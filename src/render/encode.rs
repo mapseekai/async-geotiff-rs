@@ -87,8 +87,10 @@ const JPEG_QUALITY: u8 = 75;
 
 /// Encode an interleaved RGBA `(H, W, 4)` tile to `format`.
 ///
-/// PNG is always available. WebP and JPEG require their respective cargo
-/// features; requesting them in a build without the feature returns an error.
+/// # Errors
+///
+/// Returns [`AgError::UnsupportedPixel`] for a channel count other than four or
+/// a disabled output format. Encoder failures return [`AgError::Encode`].
 pub fn encode(rgba: &Array3<u8>, format: TileFormat) -> AgResult<Bytes> {
     format.ensure_available()?;
     match format {
@@ -118,9 +120,7 @@ fn encode_webp(rgba: &Array3<u8>) -> AgResult<Bytes> {
         .as_slice()
         .expect("rgba array must be contiguous after as_standard_layout");
     let mut buf = Vec::new();
-    WebPEncoder::new_lossless(&mut buf)
-        .write_image(raw, w, h, ColorType::Rgba8.into())
-        .map_err(|e| AgError::Tiff(format!("webp encode: {e}")))?;
+    WebPEncoder::new_lossless(&mut buf).write_image(raw, w, h, ColorType::Rgba8.into())?;
     Ok(Bytes::from(buf))
 }
 
@@ -143,9 +143,12 @@ fn encode_jpeg(rgba: &Array3<u8>) -> AgResult<Bytes> {
         .as_slice()
         .expect("rgb array is contiguous after flatten");
     let mut buf = Vec::new();
-    JpegEncoder::new_with_quality(&mut buf, JPEG_QUALITY)
-        .write_image(raw, w, h, ColorType::Rgb8.into())
-        .map_err(|e| AgError::Tiff(format!("jpeg encode: {e}")))?;
+    JpegEncoder::new_with_quality(&mut buf, JPEG_QUALITY).write_image(
+        raw,
+        w,
+        h,
+        ColorType::Rgb8.into(),
+    )?;
     Ok(Bytes::from(buf))
 }
 
@@ -185,8 +188,12 @@ fn flatten_to_rgb_black(rgba: &Array3<u8>) -> AgResult<Array3<u8>> {
 
 /// Encode an `(height, width, 4)` RGBA array as a lossless PNG.
 ///
-/// Non-contiguous arrays are copied to standard layout. A different channel
-/// count or an encoder failure returns an error.
+/// Non-contiguous arrays are copied to standard layout.
+///
+/// # Errors
+///
+/// Returns [`AgError::UnsupportedPixel`] for a channel count other than four
+/// and [`AgError::Encode`] when the PNG encoder fails.
 pub fn encode_png(rgba: &Array3<u8>) -> AgResult<Bytes> {
     let (h, w, c) = (
         rgba.shape()[0] as u32,
@@ -202,12 +209,10 @@ pub fn encode_png(rgba: &Array3<u8>) -> AgResult<Bytes> {
     let raw = standard
         .as_slice()
         .expect("rgba array must be contiguous after as_standard_layout");
-    let mut buf = Vec::with_capacity((w * h * 4) as usize);
+    let mut buf = Vec::with_capacity(raw.len());
     let encoder =
         PngEncoder::new_with_quality(&mut buf, CompressionType::Fast, FilterType::NoFilter);
-    encoder
-        .write_image(raw, w, h, ColorType::Rgba8.into())
-        .map_err(|e| crate::error::AgError::Tiff(format!("png encode: {e}")))?;
+    encoder.write_image(raw, w, h, ColorType::Rgba8.into())?;
     Ok(Bytes::from(buf))
 }
 

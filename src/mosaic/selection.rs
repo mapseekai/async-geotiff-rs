@@ -69,24 +69,9 @@ pub struct Reducer<State = EmptyReducer> {
     _state: PhantomData<State>,
 }
 
-/// `true` if pixel `(y, x)` is valid. `None` mask = everything valid, with no
-/// allocation — read-only paths never materialize an all-true array.
-#[inline]
-fn valid(m: Option<&Array2<bool>>, y: usize, x: usize) -> bool {
-    m.is_none_or(|m| m[[y, x]])
-}
-
 #[inline(always)]
 const fn linear_offset(band: usize, plane: usize, pixel: usize) -> usize {
     band * plane + pixel
-}
-
-/// Materialize an owned mask only where the reducer must *store* one (first
-/// feed of First/Highest/Lowest, every Median feed). Clones the source mask if
-/// present; allocates all-true otherwise.
-fn owned_mask(m: Option<&Array2<bool>>, h: usize, w: usize) -> Array2<bool> {
-    m.cloned()
-        .unwrap_or_else(|| Array2::from_elem((h, w), true))
 }
 
 impl Reducer<EmptyReducer> {
@@ -137,8 +122,8 @@ impl<State> Reducer<State> {
     ///
     /// Pixels are widened to f64 here (8× the footprint of u8 imagery, like
     /// rio-tiler) so every selection method reduces over one numeric type;
-    /// the composite is narrowed back at render time. The asset's mask is
-    /// borrowed — it is only copied where a method must retain it.
+    /// the composite is narrowed back at render time. The validity mask
+    /// combines the asset mask, NoData and finiteness across the entire tuple.
     fn feed_impl(&mut self, img: &ImageData) -> AgResult<()> {
         let shape = (img.pixels.bands(), img.pixels.height(), img.pixels.width());
         let previous = self
@@ -174,69 +159,48 @@ impl<State> Reducer<State> {
         // (bands, h, w), borrowed for F64.
         let arr = img.pixels.as_f64();
         // Normalize whole-tuple validity once for every selection method.
-        let normalized_mask = Array2::from_shape_fn((shape.1, shape.2), |(r, c)| {
-            valid(img.mask.as_ref(), r, c)
+        let mask = Array2::from_shape_fn((shape.1, shape.2), |(r, c)| {
+            img.mask.as_ref().is_none_or(|mask| mask[[r, c]])
                 && (0..shape.0).all(|b| {
                     let v = arr[[b, r, c]];
                     v.is_finite() && img.nodata.is_none_or(|nd| nd.is_nan() || v != nd)
                 })
         });
-        let m = Some(&normalized_mask);
         if self.bbox.is_none() {
             self.bbox = Some(img.bbox);
             self.crs = Some(img.crs.clone());
             self.transform = Some(img.transform);
         }
         match self.method {
-            PixelSelection::First => self.feed_first(arr, m),
-            PixelSelection::Highest => self.feed_extreme(arr, m, true),
-            PixelSelection::Lowest => self.feed_extreme(arr, m, false),
-            PixelSelection::Mean => {
-                self.feed_mean(&arr, &normalized_mask);
-                Ok(())
-            }
-            PixelSelection::Median => {
-                if let Some((first, _)) = self.stack.first() {
-                    debug_assert_eq!(
-                        arr.dim(),
-                        first.dim(),
-                        "mosaic assets must be homogeneous (same shape)"
-                    );
-                }
-                let (_, h, w) = arr.dim();
-                let m = owned_mask(m, h, w);
-                self.stack.push((arr.into_owned(), m));
-                Ok(())
-            }
+            PixelSelection::First => self.feed_first(arr, mask),
+            PixelSelection::Highest => self.feed_extreme(arr, mask, true),
+            PixelSelection::Lowest => self.feed_extreme(arr, mask, false),
+            PixelSelection::Mean => self.feed_mean(&arr, &mask),
+            PixelSelection::Median => self.stack.push((arr.into_owned(), mask)),
         }
+        Ok(())
     }
 
-    fn feed_first(&mut self, arr: Cow<'_, Array3<f64>>, m: Option<&Array2<bool>>) -> AgResult<()> {
+    fn feed_first(&mut self, arr: Cow<'_, Array3<f64>>, mask: Array2<bool>) {
         match (&mut self.acc, &mut self.acc_mask) {
             (None, _) => {
                 // Seed `remaining_invalid` from the first asset so `is_done`
-                // is O(1) thereafter (decremented as holes fill). A `None`
-                // mask means fully valid: zero holes, no mask scan.
-                let (_, h, w) = arr.dim();
-                self.remaining_invalid = m.map_or(0, |m| m.iter().filter(|&&v| !v).count());
-                self.acc_mask = Some(owned_mask(m, h, w));
+                // is O(1) thereafter (decremented as holes fill).
+                self.remaining_invalid = mask.iter().filter(|&&v| !v).count();
+                self.acc_mask = Some(mask);
                 self.acc = Some(arr.into_owned());
             }
             (Some(acc), Some(am)) => {
                 let (bands, h, w) = acc.dim();
                 let plane = h * w;
-                let mask_slice = match m {
-                    None => Some(None),
-                    Some(mask) => mask.as_slice().map(Some),
-                };
                 if let (Some(acc), Some(am), Some(arr), Some(mask)) = (
                     acc.as_slice_mut(),
                     am.as_slice_mut(),
                     arr.as_slice(),
-                    mask_slice,
+                    mask.as_slice(),
                 ) {
                     for i in 0..plane {
-                        if !am[i] && mask.is_none_or(|mask| mask[i]) {
+                        if !am[i] && mask[i] {
                             for b in 0..bands {
                                 let offset = linear_offset(b, plane, i);
                                 acc[offset] = arr[offset];
@@ -248,8 +212,7 @@ impl<State> Reducer<State> {
                 } else {
                     for y in 0..h {
                         for x in 0..w {
-                            // fill only where acc is still invalid AND arr is valid
-                            if !am[[y, x]] && valid(m, y, x) {
+                            if !am[[y, x]] && mask[[y, x]] {
                                 for b in 0..bands {
                                     acc[[b, y, x]] = arr[[b, y, x]];
                                 }
@@ -262,7 +225,6 @@ impl<State> Reducer<State> {
             }
             _ => unreachable!("acc and acc_mask set together"),
         }
-        Ok(())
     }
 
     /// Update each band's running mean using the pixel's shared tuple count.
@@ -310,33 +272,23 @@ impl<State> Reducer<State> {
         }
     }
 
-    fn feed_extreme(
-        &mut self,
-        arr: Cow<'_, Array3<f64>>,
-        m: Option<&Array2<bool>>,
-        want_high: bool,
-    ) -> AgResult<()> {
+    fn feed_extreme(&mut self, arr: Cow<'_, Array3<f64>>, mask: Array2<bool>, want_high: bool) {
         match (&mut self.acc, &mut self.acc_mask) {
             (None, _) => {
-                let (_, h, w) = arr.dim();
-                self.acc_mask = Some(owned_mask(m, h, w));
+                self.acc_mask = Some(mask);
                 self.acc = Some(arr.into_owned());
             }
             (Some(acc), Some(am)) => {
                 let (bands, h, w) = acc.dim();
                 let plane = h * w;
-                let mask_slice = match m {
-                    None => Some(None),
-                    Some(mask) => mask.as_slice().map(Some),
-                };
                 if let (Some(acc), Some(am), Some(arr), Some(mask)) = (
                     acc.as_slice_mut(),
                     am.as_slice_mut(),
                     arr.as_slice(),
-                    mask_slice,
+                    mask.as_slice(),
                 ) {
                     for i in 0..plane {
-                        if !mask.is_none_or(|mask| mask[i]) {
+                        if !mask[i] {
                             continue;
                         }
                         // Compare on the configured channel; replace the whole tuple.
@@ -358,7 +310,7 @@ impl<State> Reducer<State> {
                 } else {
                     for y in 0..h {
                         for x in 0..w {
-                            if !valid(m, y, x) {
+                            if !mask[[y, x]] {
                                 continue;
                             }
                             // Compare on the configured channel; replace the whole tuple.
@@ -379,9 +331,8 @@ impl<State> Reducer<State> {
                     }
                 }
             }
-            _ => unreachable!(),
+            _ => unreachable!("acc and acc_mask set together"),
         }
-        Ok(())
     }
 
     /// `true` when the method can short-circuit (tile fully covered).
@@ -389,11 +340,8 @@ impl<State> Reducer<State> {
     /// O(1): only `First` exits-when-filled, and it tracks `remaining_invalid`
     /// incrementally as holes fill, so no full mask scan is needed.
     pub fn is_done(&self) -> bool {
-        if !self.method.exits_when_filled() {
-            return false;
-        }
         // `remaining_invalid` is `usize::MAX` until the first feed sizes it.
-        self.acc.is_some() && self.remaining_invalid == 0
+        self.method.exits_when_filled() && self.remaining_invalid == 0
     }
 }
 
@@ -402,41 +350,27 @@ impl Reducer<NonEmptyReducer> {
         self.feed_impl(img)
     }
 
-    /// Collapse to one `ImageData`.
-    pub fn finish(self) -> AgResult<ImageData> {
+    /// Collapse the fed assets into one image, preserving the composite mask.
+    #[must_use]
+    pub fn finish(self) -> ImageData {
         let (data, mask) = match self.method {
-            PixelSelection::First | PixelSelection::Highest | PixelSelection::Lowest => {
-                let acc = self
-                    .acc
-                    .ok_or_else(|| AgError::Mosaic("no assets fed".into()))?;
-                (
-                    acc,
-                    self.acc_mask
-                        .expect("invariant: acc_mask is set whenever acc is set"),
-                )
-            }
-            PixelSelection::Mean => {
-                let out = self
-                    .acc
-                    .ok_or_else(|| AgError::Mosaic("no assets fed".into()))?;
-                let mask = self.acc_mask.expect("Mean accumulator has a validity mask");
-                (out, mask)
-            }
-            PixelSelection::Median => {
-                if self.stack.is_empty() {
-                    return Err(AgError::Mosaic("no assets fed".into()));
-                }
-                aggregate_median(&self.stack)
-            }
+            PixelSelection::Median => aggregate_median(&self.stack),
+            PixelSelection::First
+            | PixelSelection::Highest
+            | PixelSelection::Lowest
+            | PixelSelection::Mean => (
+                self.acc.expect("first feed initializes the accumulator"),
+                self.acc_mask.expect("first feed initializes the mask"),
+            ),
         };
-        Ok(ImageData {
+        ImageData {
             pixels: PixelData::F64(data),
             mask: Some(mask),
-            bbox: self.bbox.unwrap(),
-            crs: self.crs.unwrap(),
-            transform: self.transform.unwrap(),
+            bbox: self.bbox.expect("first feed records asset bounds"),
+            crs: self.crs.expect("first feed records asset CRS"),
+            transform: self.transform.expect("first feed records the pixel grid"),
             nodata: None,
-        })
+        }
     }
 }
 
@@ -569,7 +503,7 @@ mod tests {
         for image in &images[1..] {
             reducer.feed(image).unwrap();
         }
-        reducer.finish().unwrap()
+        reducer.finish()
     }
 
     #[test]
@@ -605,6 +539,26 @@ mod tests {
             let mut shifted = img(&[2.0], &[true]);
             shifted.transform = shifted.transform.translated(1.0, 0.0);
             assert!(reducer.feed(&shifted).is_err(), "{method:?}");
+        }
+    }
+
+    #[test]
+    fn all_invalid_assets_keep_a_fully_invalid_mask() {
+        let image = img(&[f64::NAN, 42.0], &[true, false]);
+        for method in [
+            PixelSelection::First,
+            PixelSelection::Highest,
+            PixelSelection::Lowest,
+            PixelSelection::Mean,
+            PixelSelection::Median,
+        ] {
+            let reducer = Reducer::new(method).feed(&image).unwrap();
+            assert!(!reducer.is_done(), "{method:?}");
+            assert_eq!(
+                reducer.finish().mask.unwrap(),
+                Array2::from_elem((1, 2), false),
+                "{method:?}"
+            );
         }
     }
 
@@ -690,6 +644,12 @@ mod tests {
         assert_reduction(PixelSelection::Median, &images, &expected);
 
         images.reverse();
+        assert_reduction(PixelSelection::Highest, &images, &[9.0; 12]);
+        assert_reduction(
+            PixelSelection::Lowest,
+            &images,
+            &[0.0, 2.0, 9.0, 9.0, 9.0, 5.0, 6.0, 8.0, 9.0, 9.0, 9.0, 11.0],
+        );
         assert_reduction(PixelSelection::Mean, &images, &expected);
     }
 
@@ -701,7 +661,7 @@ mod tests {
         assert!(!r.is_done()); // pixel 1 still invalid
         r.feed(&img(&[9.0, 2.0], &[true, true])).unwrap();
         assert!(r.is_done()); // all valid now
-        let out = r.finish().unwrap();
+        let out = r.finish();
         let d = out.pixels.to_f64();
         assert_eq!(d[[0, 0, 0]], 1.0); // first asset wins (not overwritten)
         assert_eq!(d[[0, 0, 1]], 2.0); // filled from second
@@ -714,13 +674,13 @@ mod tests {
             .unwrap();
         hi.feed(&img(&[5.0], &[true])).unwrap();
         hi.feed(&img(&[3.0], &[true])).unwrap();
-        assert_eq!(hi.finish().unwrap().pixels.to_f64()[[0, 0, 0]], 5.0);
+        assert_eq!(hi.finish().pixels.to_f64()[[0, 0, 0]], 5.0);
 
         let mut lo = Reducer::new(PixelSelection::Lowest)
             .feed(&img(&[4.0], &[true]))
             .unwrap();
         lo.feed(&img(&[2.0], &[true])).unwrap();
-        assert_eq!(lo.finish().unwrap().pixels.to_f64()[[0, 0, 0]], 2.0);
+        assert_eq!(lo.finish().pixels.to_f64()[[0, 0, 0]], 2.0);
     }
 
     #[test]
@@ -731,14 +691,14 @@ mod tests {
         me.feed(&img(&[6.0], &[true])).unwrap();
         me.feed(&img(&[100.0], &[false])).unwrap(); // ignored
         assert!(!me.is_done()); // stack family: no short-circuit
-        assert_eq!(me.finish().unwrap().pixels.to_f64()[[0, 0, 0]], 4.0);
+        assert_eq!(me.finish().pixels.to_f64()[[0, 0, 0]], 4.0);
 
         let mut md = Reducer::new(PixelSelection::Median)
             .feed(&img(&[1.0], &[true]))
             .unwrap();
         md.feed(&img(&[10.0], &[true])).unwrap();
         md.feed(&img(&[3.0], &[true])).unwrap();
-        assert_eq!(md.finish().unwrap().pixels.to_f64()[[0, 0, 0]], 3.0);
+        assert_eq!(md.finish().pixels.to_f64()[[0, 0, 0]], 3.0);
     }
 
     #[test]
@@ -755,14 +715,14 @@ mod tests {
         );
         hi.feed(&img(&[7.0], &[true])).unwrap();
         assert!(!hi.is_done());
-        assert_eq!(hi.finish().unwrap().pixels.to_f64()[[0, 0, 0]], 7.0);
+        assert_eq!(hi.finish().pixels.to_f64()[[0, 0, 0]], 7.0);
 
         let mut lo = Reducer::new(PixelSelection::Lowest)
             .feed(&img(&[3.0], &[true]))
             .unwrap();
         assert!(!lo.is_done());
         lo.feed(&img(&[1.0], &[true])).unwrap();
-        assert_eq!(lo.finish().unwrap().pixels.to_f64()[[0, 0, 0]], 1.0);
+        assert_eq!(lo.finish().pixels.to_f64()[[0, 0, 0]], 1.0);
     }
 
     #[test]
@@ -796,7 +756,7 @@ mod tests {
             .unwrap();
         md.feed(&img(&[f64::NAN], &[true])).unwrap();
         md.feed(&img(&[3.0], &[true])).unwrap();
-        let v = md.finish().unwrap().pixels.to_f64()[[0, 0, 0]];
+        let v = md.finish().pixels.to_f64()[[0, 0, 0]];
         // NaN is excluded: median of [1.0, 3.0] = 2.0
         assert!(v.is_finite()); // no panic
         assert_eq!(v, 2.0);
@@ -807,6 +767,6 @@ mod tests {
         me.feed(&img(&[f64::NAN], &[true])).unwrap();
         me.feed(&img(&[4.0], &[true])).unwrap();
         // NaN filtered out: mean of [2.0, 4.0] = 3.0
-        assert_eq!(me.finish().unwrap().pixels.to_f64()[[0, 0, 0]], 3.0);
+        assert_eq!(me.finish().pixels.to_f64()[[0, 0, 0]], 3.0);
     }
 }

@@ -1,7 +1,7 @@
 //! Immutable Raster Style input and render-plan access.
 use super::{raster::RasterPlan, TileFormat};
 use crate::error::AgResult;
-use crate::render::pipeline::CompiledTileStyle;
+use crate::render::CompiledTileStyle;
 use crate::warp::resampler::Resampling;
 use std::sync::{Arc, OnceLock};
 

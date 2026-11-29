@@ -252,8 +252,7 @@ pub fn stitch_with_info<A: Borrow<Array>>(
     let planar = info.planar;
     validate_window_shape(width, height)?;
     let bands = info.bands;
-    let dst_h = height as usize;
-    let dst_w = width as usize;
+    let output_shape = (bands, height as usize, width as usize);
     let tw = info.tile_width as i64;
     let th = info.tile_height as i64;
     let row_end = checked_window_end(row_off, height, "row")?;
@@ -267,7 +266,7 @@ pub fn stitch_with_info<A: Borrow<Array>>(
 
     macro_rules! stitch_for {
         ($variant:ident, $t:ty, $wrap:ident) => {{
-            let mut out = Array3::<$t>::from_elem((bands, dst_h, dst_w), <$t>::default());
+            let mut out = Array3::<$t>::from_elem(output_shape, <$t>::default());
             for ((tx, ty), arr) in coords.iter().zip(arrays.iter()) {
                 let arr = arr.borrow();
                 let tile_col = (*tx as i64) * tw;
@@ -319,7 +318,7 @@ pub fn stitch_with_info<A: Borrow<Array>>(
         | TypedArray::UInt64(_)
         | TypedArray::Int64(_)
         | TypedArray::Bool(_) => {
-            stitch_upcast_to_f32(arrays, coords, info, col_off, row_off, width, height)
+            stitch_upcast_to_f32(arrays, coords, info, requested, output_shape)
         }
     }
 }
@@ -363,25 +362,18 @@ fn arrange_planar_view<'a, T: 'static>(
     }
 }
 
-/// Fallback for Int8/Int64/UInt64/Bool — upcast to f32 (avoids growing
-/// `PixelData` enum + lets the warp's f32 SIMD path stay native).
+/// Upcast Int8, Int64, UInt64 and Bool into the existing f32 pixel variant.
 fn stitch_upcast_to_f32<A: Borrow<Array>>(
     arrays: &[A],
     coords: &[(usize, usize)],
     info: &IfdInfo<ValidatedIfdInfo>,
-    col_off: i64,
-    row_off: i64,
-    width: u64,
-    height: u64,
+    requested: RequestedWindow,
+    output_shape: (usize, usize, usize),
 ) -> AgResult<PixelData> {
-    validate_window_shape(width, height)?;
     let tw = info.tile_width as i64;
     let th = info.tile_height as i64;
     let bands = info.bands;
-    let row_end = checked_window_end(row_off, height, "row")?;
-    let col_end = checked_window_end(col_off, width, "column")?;
-    let requested = requested_window(col_off, row_off, col_end, row_end);
-    let mut out = Array3::<f32>::zeros((bands, height as usize, width as usize));
+    let mut out = Array3::<f32>::zeros(output_shape);
     let planar = info.planar;
     for ((tx, ty), arr) in coords.iter().zip(arrays.iter()) {
         let arr = arr.borrow();

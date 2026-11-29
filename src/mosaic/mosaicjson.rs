@@ -2,7 +2,7 @@
 //! MosaicJSON document (quadkey index). Building the index is out of scope.
 
 use std::collections::{BTreeMap, HashMap};
-
+use std::str::FromStr;
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -147,8 +147,8 @@ fn default_version() -> String {
 
 /// A [`MosaicSource`] backed by a cogeo-mosaic MosaicJSON quadkey index.
 ///
-/// MosaicJSON quadkey indices are defined in the WebMercatorQuad tile matrix;
-/// using this source with another TMS is not meaningful.
+/// Use [`str::parse`] to construct the source from a MosaicJSON document.
+/// The quadkey index uses the WebMercatorQuad tile matrix.
 #[derive(Clone)]
 pub struct MosaicJsonSource {
     doc: Arc<MosaicJson>,
@@ -157,10 +157,14 @@ pub struct MosaicJsonSource {
     bbox: Bbox,
 }
 
-impl MosaicJsonSource {
-    /// Parse a MosaicJSON document from raw JSON bytes/string.
-    #[allow(clippy::should_implement_trait)]
-    pub fn from_str(json: &str) -> AgResult<Self> {
+impl FromStr for MosaicJsonSource {
+    type Err = AgError;
+
+    /// Parse and validate a MosaicJSON document from a JSON string.
+    ///
+    /// # Errors
+    /// Returns [`AgError::Mosaic`] for invalid JSON or an invalid MosaicJSON document.
+    fn from_str(json: &str) -> AgResult<Self> {
         let mut doc: MosaicJson = serde_json::from_str(json)
             .map_err(|e| AgError::Mosaic(format!("parse MosaicJSON: {e}")))?;
         validate_document(&mut doc)?;
@@ -175,7 +179,9 @@ impl MosaicJsonSource {
             doc: Arc::new(doc),
         })
     }
+}
 
+impl MosaicJsonSource {
     /// WGS84 bounds of the whole mosaic (mosaic-level, not per-asset).
     pub fn bounds(&self) -> Bbox {
         self.bbox
@@ -278,13 +284,6 @@ impl MosaicSource for MosaicJsonSource {
     }
 
     async fn assets_for_tile(&self, coord: TileCoord) -> AgResult<Vec<AssetRef>> {
-        if coord.tms != TileMatrixSet::WebMercatorQuad {
-            return Err(AgError::query(
-                "tms",
-                "MosaicJSON quadkey indexes only support WebMercatorQuad",
-            ));
-        }
-
         Ok(self
             .assets_for_tile_with_options(coord, &DiscoveryOptions::default())
             .await?
@@ -446,7 +445,7 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_coordinates_fail_before_quadkey_lookup() {
-        let source = MosaicJsonSource::from_str(DOC).unwrap();
+        let source: MosaicJsonSource = DOC.parse().unwrap();
         for (z, x, y) in [(1, 2, 0), (1, 0, 2), (33, 17, 19), (u8::MAX, 0, 0)] {
             let coord = TileCoord {
                 tms: TileMatrixSet::WebMercatorQuad,
@@ -465,7 +464,7 @@ mod tests {
 
     #[tokio::test]
     async fn lower_zoom_unions_matching_prefix_assets() {
-        let source = MosaicJsonSource::from_str(DOC).unwrap();
+        let source: MosaicJsonSource = DOC.parse().unwrap();
         let got = source
             .assets_for_tile(coord_for_quadkey("123012"))
             .await
@@ -480,7 +479,7 @@ mod tests {
 
     #[tokio::test]
     async fn zoom_zero_empty_prefix_returns_all_assets() {
-        let source = MosaicJsonSource::from_str(DOC).unwrap();
+        let source: MosaicJsonSource = DOC.parse().unwrap();
         let got = source.assets_for_tile(coord_for_quadkey("")).await.unwrap();
         let urls: Vec<_> = got.iter().map(|asset| asset.url.as_str()).collect();
 
@@ -492,7 +491,7 @@ mod tests {
 
     #[tokio::test]
     async fn exact_zoom_returns_listed_assets() {
-        let s = MosaicJsonSource::from_str(DOC).unwrap();
+        let s: MosaicJsonSource = DOC.parse().unwrap();
         let got = s
             .assets_for_tile(coord_for_quadkey("1230123"))
             .await
@@ -503,7 +502,7 @@ mod tests {
 
     #[test]
     fn preserves_mosaicjson_003_metadata_and_unknown_fields() {
-        let s = MosaicJsonSource::from_str(DOC).unwrap();
+        let s: MosaicJsonSource = DOC.parse().unwrap();
         let doc = s.document();
         assert_eq!(doc.name.as_deref(), Some("fixture"));
         assert_eq!(doc.version, "1.2.3");
@@ -520,7 +519,8 @@ mod tests {
 
     #[tokio::test]
     async fn bounded_discovery_counts_unique_urls_and_keeps_leases() {
-        let source = MosaicJsonSource::from_str(r#"{"mosaicjson":"0.0.3","minzoom":0,"maxzoom":1,"quadkey_zoom":0,"tiles":{"": ["a", "a", "b"]}}"#).unwrap();
+        let doc = r#"{"mosaicjson":"0.0.3","minzoom":0,"maxzoom":1,"quadkey_zoom":0,"tiles":{"": ["a", "a", "b"]}}"#;
+        let source: MosaicJsonSource = doc.parse().unwrap();
         let budget = crate::resource::WorkBudget::new(4096);
         let options = DiscoveryOptions {
             max_assets: 2,
@@ -567,24 +567,29 @@ mod tests {
     }
 
     #[test]
-    fn empty_tiles_is_error() {
-        let bad = r#"{"mosaicjson":"0.0.3","minzoom":1,"maxzoom":2,"bounds":[-180,-90,180,90],"tiles":{}}"#;
-        assert!(MosaicJsonSource::from_str(bad).is_err());
+    fn syntax_and_document_validation_report_mosaic_errors() {
+        let empty_tiles = r#"{"mosaicjson":"0.0.3","minzoom":1,"maxzoom":2,"bounds":[-180,-90,180,90],"tiles":{}}"#;
+        let result: AgResult<MosaicJsonSource> = empty_tiles.parse();
+        assert!(matches!(result, Err(AgError::Mosaic(msg)) if msg.contains("has no tiles")));
+        let result: AgResult<MosaicJsonSource> = "{".parse();
+        assert!(matches!(result, Err(AgError::Mosaic(msg)) if msg.contains("parse MosaicJSON")));
     }
 
     #[tokio::test]
     async fn rejects_non_webmercator_tile_matrix_set() {
-        let s = MosaicJsonSource::from_str(DOC).unwrap();
-        let err = s
-            .assets_for_tile(TileCoord {
-                tms: TileMatrixSet::WorldCrs84Quad,
-                z: 7,
-                x: 0,
-                y: 0,
-            })
-            .await
-            .unwrap_err();
-        assert!(matches!(err, AgError::Query { name, .. } if name == "tms"));
+        let s: MosaicJsonSource = DOC.parse().unwrap();
+        let coord = TileCoord {
+            tms: TileMatrixSet::WorldCrs84Quad,
+            z: 7,
+            x: 0,
+            y: 0,
+        };
+        assert!(matches!(s.assets_for_tile(coord).await,
+            Err(AgError::Query { name, .. }) if name == "tms"));
+        assert!(
+            matches!(s.assets_for_tile_with_options(coord, &DiscoveryOptions::default()).await,
+            Err(AgError::Query { name, .. }) if name == "tms")
+        );
     }
 
     #[test]
@@ -598,7 +603,7 @@ mod tests {
           "data_type": "bogus",
           "tiles": {"0": ["a.tif"]}
         }"#;
-        let s = MosaicJsonSource::from_str(doc).unwrap();
+        let s: MosaicJsonSource = doc.parse().unwrap();
         assert!(s.document().data_type.is_none());
     }
 
@@ -612,7 +617,8 @@ mod tests {
           "bounds": [-180, -90, 180, 90],
           "tiles": {"000": ["a.tif"]}
         }"#;
-        assert!(MosaicJsonSource::from_str(bad_zoom).is_err());
+        let result: AgResult<MosaicJsonSource> = bad_zoom.parse();
+        assert!(result.is_err());
 
         let bad_key = r#"{
           "mosaicjson": "0.0.3",
@@ -622,6 +628,7 @@ mod tests {
           "bounds": [-180, -90, 180, 90],
           "tiles": {"04": ["a.tif"]}
         }"#;
-        assert!(MosaicJsonSource::from_str(bad_key).is_err());
+        let result: AgResult<MosaicJsonSource> = bad_key.parse();
+        assert!(result.is_err());
     }
 }

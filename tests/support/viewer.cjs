@@ -1,11 +1,28 @@
 // Execute the actual inline viewers with delayed metadata and lightweight map stubs.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const {pathToFileURL} = require("node:url");
 const vm = require("node:vm");
 
-async function check(viewer, method = null, defaultStretch = "none", invalidFields = null) {
-  const html = fs.readFileSync(`examples/${viewer}.html`, "utf8");
-  const requests = [], pending = [], maps = [], elements = new Map();
+const examples = new URL("../../examples/", pathToFileURL(__filename));
+const TILE_SCHEMA = "https://mapseekai.github.io/raster-style/extensions/raster/tile/v1.0.0/schema.json";
+const MOSAIC_SCHEMA = "https://mapseekai.github.io/raster-style/extensions/raster/mosaic/v1.0.0/schema.json";
+
+async function check(viewer, {
+  method = null,
+  defaultStretch = "none",
+  invalidFields = null,
+  page = `http://test/${viewer}`,
+  tileOrigin = "http://test"
+} = {}) {
+  const html = fs.readFileSync(new URL(`${viewer}.html`, examples), "utf8");
+  const location = new URL(page);
+  const query = new URLSearchParams("dataset=single.tif&version=3.0&type=rgb&bidx=1&bidx=2&bidx=3");
+  for (const [name, value] of query) location.searchParams.append(name, value);
+  location.searchParams.set("extensions", JSON.stringify([TILE_SCHEMA]));
+  location.searchParams.set("extension_fields", invalidFields ?? JSON.stringify({"raster:tile":{format:"png",tilesize:64}}));
+  if (method !== null) location.searchParams.set("method", method);
+  const requests = [], pending = [], maps = [], elements = new Map(), permalinks = [];
   class Element {
     constructor(name = "", value = "") { this.name = name; this.value = value; this.options = []; this.events = {}; }
     addEventListener(name, fn) { (this.events[name] ??= []).push(fn); }
@@ -27,6 +44,7 @@ async function check(viewer, method = null, defaultStretch = "none", invalidFiel
   const record = url => { if (url?.includes("/tiles/")) requests.push(url); };
   class FakeMap {
     constructor(options = {}) {
+      this.options = options;
       this.events = {}; this.loaded = false; this.sources = {...options.style?.sources}; this.layers = {};
       for (const source of Object.values(this.sources)) for (const url of source.tiles ?? []) record(url);
       maps.push(this);
@@ -50,7 +68,7 @@ async function check(viewer, method = null, defaultStretch = "none", invalidFiel
   class Layer { setSource() {} setOpacity() {} }
   const context = {
     console, URLSearchParams, Number, Boolean,
-    window:{location:{search:"?dataset=single.tif&version=3.0&type=rgb&bidx=1&bidx=2&bidx=3&extensions=" + encodeURIComponent(JSON.stringify(["https://mapseekai.github.io/raster-style/extensions/raster/tile/v1.0.0/schema.json"])) + "&extension_fields=" + encodeURIComponent(JSON.stringify({"raster:tile":{format:"png",tilesize:64}})) + (method === null ? "" : `&method=${method}`), protocol:"http:", origin:"http://test"}, history:{replaceState() {}}},
+    window:{location, history:{replaceState:(_, __, url) => permalinks.push(url)}},
     document:{getElementById:id => elements.get(id), createElement:() => new Element()},
     Option: function(label, value) { this.value = value; this.textContent = label; },
     fetch:url => new Promise(resolve => pending.push({url,resolve})),
@@ -58,14 +76,21 @@ async function check(viewer, method = null, defaultStretch = "none", invalidFiel
     L:{map:() => new FakeMap(),tileLayer:url => { record(url); return {addTo(){return this;},bringToBack(){},setOpacity(){}}; }},
     ol:{source:{XYZ:class {constructor({url}) {record(url);}},OSM:class {}},layer:{Tile:Layer},Map:FakeMap,View:class {},proj:{transformExtent:b=>b}},
   };
-  if (invalidFields !== null) {
-    const search = new URLSearchParams(context.window.location.search);
-    search.set("extension_fields", invalidFields);
-    context.window.location.search = `?${search}`;
-  }
   vm.createContext(context);
+  const assets = new Set();
   const run = () => {
-    for (const match of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)) vm.runInContext(match[1], context);
+    for (const [, attributes, inline] of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)) {
+      const src = attributes.match(/\bsrc="([^"]+)"/)?.[1];
+      if (!src) {
+        vm.runInContext(inline, context);
+        continue;
+      }
+      const url = new URL(src, location);
+      if (url.protocol !== "file:" && url.origin !== location.origin) continue;
+      const file = url.protocol === "file:" ? url : new URL(`.${url.pathname}`, examples);
+      vm.runInContext(fs.readFileSync(file, "utf8"), context, {filename: file.pathname});
+      assets.add(url.href);
+    }
   };
   if (invalidFields !== null) {
     assert.throws(run);
@@ -76,6 +101,7 @@ async function check(viewer, method = null, defaultStretch = "none", invalidFiel
     return;
   }
   run();
+  assert.ok(assets.has(new URL("raster-style-params.js", location).href));
   const flush = async () => { for (let i=0;i<10;i++) await Promise.resolve(); };
   const reply = (part, data, bands) => {
     const call = pending.find(p=>p.url.includes(part)); assert.ok(call, `${viewer}: missing ${part}`);
@@ -84,26 +110,33 @@ async function check(viewer, method = null, defaultStretch = "none", invalidFiel
   };
   assert.equal(requests.length,0,`${viewer}: raster fetched during bootstrap`);
   maps.forEach(map=>map.emitLoad());
-  reply("/formats",[{value:"png",label:"PNG"}]); await flush();
+  reply("/formats",[{value:"png",label:"PNG"},{value:"webp",label:"WEBP"}]); await flush();
   assert.equal(requests.length,0,`${viewer}: format readiness started raster before dataset`);
   reply("/datasets",["single.tif"]); await flush();
   assert.equal(requests.length,0,`${viewer}: dataset list started raster before metadata`);
   reply("/bounds",[0,0,1,1],"1"); await flush();
   assert.ok(requests.length > 0,`${viewer}: raster never started`);
   for (const url of requests) {
-    const params = new URL(url).searchParams;
+    const tileUrl = new URL(url);
+    assert.equal(tileUrl.origin, tileOrigin);
+    const params = tileUrl.searchParams;
     assert.equal(params.get("dataset"),"single.tif");
     assert.deepEqual(params.getAll("bidx"),["1"],`${viewer}: expected explicit single-band selection`);
     assert.equal(params.get("version"),"3.0");
     assert.equal(params.get("type"),"gray");
     const extensions = JSON.parse(params.get("extensions"));
-    assert.ok(extensions.includes("https://mapseekai.github.io/raster-style/extensions/raster/tile/v1.0.0/schema.json"));
+    assert.deepEqual(extensions, [TILE_SCHEMA]);
     const tile = JSON.parse(params.get("extension_fields"))["raster:tile"];
     assert.equal(tile.format, "png");
     assert.equal(tile.tilesize, 64);
     for (const legacy of ["format", "tilesize", "lossless", "pixel_selection", "stage", "rank_channel"]) assert.equal(params.has(legacy), false);
     assert.equal(params.get("method"),method ?? defaultStretch);
     assert.equal(params.has("stretch"),false);
+  }
+  if (location.protocol === "file:") {
+    assert.deepEqual([...maps[0].options.center], [0, 0]);
+    assert.equal(maps[0].options.zoom, 2);
+    assert.deepEqual(permalinks, []);
   }
   const fields = viewer === "maplibre" ? "controls" : "c";
   // A user's None selection survives later metadata, including UInt16 defaults.
@@ -149,15 +182,45 @@ async function check(viewer, method = null, defaultStretch = "none", invalidFiel
   vm.runInContext(`${fields}.stretch.value = "linear"`, context);
   vm.runInContext(`${fields}.opacity.value = "0.4"`, context);
   assert.equal(new URL(vm.runInContext("tileUrl()", context)).searchParams.get("opacity"), "0.4");
-  if (viewer === "maplibre") {
+  elements.get("expression").value = "";
+  elements.get("dataset").value = "a + 雪.tif";
+  elements.get("bidx").value = "3, 1, 2";
+  elements.get("colormap").value = "viridis";
+  elements.get("format").value = "webp";
+  const rgb = new URL(vm.runInContext("tileUrl()", context));
+  assert.ok(rgb.pathname.endsWith(".webp"));
+  assert.match(rgb.search, /dataset=a%20%2B%20%E9%9B%AA\.tif/);
+  assert.equal(rgb.searchParams.get("type"), "rgb");
+  assert.deepEqual(rgb.searchParams.getAll("bidx"), ["3", "1", "2"]);
+  assert.deepEqual(rgb.searchParams.getAll("rescale"), ["0,100", "0,200", "0,300"]);
+  assert.equal(rgb.searchParams.has("colormap_name"), false);
+  assert.equal(rgb.searchParams.get("extension_fields"),
+    '{"raster:tile":{"format":"webp","lossless":true,"tilesize":64}}');
+  const maplibre = viewer === "maplibre";
+  assert.deepEqual([...rgb.searchParams.keys()], [
+    ...(maplibre ? [] : ["_v"]),
+    "bidx", "bidx", "bidx", "dataset", "extension_fields", "extensions", "method",
+    ...(maplibre ? ["mode"] : []),
+    "opacity", "reproject", "resampling", "rescale", "rescale", "rescale", "type", "version",
+    ...(maplibre ? ["_v"] : [])
+  ]);
+  elements.get("bidx").value = "";
+  elements.get("format").value = "";
+  const pseudocolor = new URL(vm.runInContext("tileUrl()", context));
+  assert.ok(pseudocolor.pathname.endsWith(".png"));
+  assert.equal(pseudocolor.searchParams.get("type"), "pseudocolor");
+  assert.equal(pseudocolor.searchParams.get("colormap_name"), "viridis");
+  assert.deepEqual(pseudocolor.searchParams.getAll("bidx"), ["1"]);
+  assert.deepEqual(pseudocolor.searchParams.getAll("rescale"), ["0,100"]);
+
+  if (maplibre) {
     vm.runInContext('controls.mode.value = "mosaic"; controls.stage.value = "after_channels"; controls.pixelSelection.value = "highest"; controls.rankChannel.value = "2"; syncSourceUi()', context);
     generated = vm.runInContext("tileUrl()", context);
     params = new URL(generated).searchParams;
     assert.ok(new URL(generated).pathname.startsWith("/mosaic/tiles/"));
-    const mosaic = JSON.parse(params.get("extension_fields"))["raster:mosaic"];
-    assert.equal(mosaic.stage, "after_channels");
-    assert.equal(mosaic.rank_channel, 2);
-    assert.equal(mosaic.pixel_selection, "highest");
+    assert.deepEqual(JSON.parse(params.get("extensions")), [MOSAIC_SCHEMA, TILE_SCHEMA]);
+    assert.equal(params.get("extension_fields"),
+      '{"raster:mosaic":{"pixel_selection":"highest","rank_channel":2,"stage":"after_channels"},"raster:tile":{"format":"png","tilesize":64}}');
     assert.equal(params.get("version"), "3.0");
     assert.equal(params.has("dataset"), false);
     vm.runInContext('controls.pixelSelection.value = "first"; syncSourceUi()', context);
@@ -180,9 +243,16 @@ async function check(viewer, method = null, defaultStretch = "none", invalidFiel
 }
 module.exports = async function checkViewer(viewer) {
   await check(viewer);
-  await check(viewer, null, "minmax");
-  await check(viewer, "none", "minmax");
-  for (const invalid of ["{", "null", "[]", "1", '{"raster:tile":null}', '{"raster:mosaic":[]}']) {
-    await check(viewer, null, "none", invalid);
+  await check(viewer, {defaultStretch: "minmax"});
+  await check(viewer, {method: "none", defaultStretch: "minmax"});
+  for (const invalidFields of ["{", "null", "[]", "1", '{"raster:tile":null}', '{"raster:mosaic":[]}']) {
+    await check(viewer, {invalidFields});
+  }
+  if (viewer === "maplibre") {
+    await check(viewer, {page: "http://test/"});
+    const page = new URL("maplibre.html", examples);
+    await check(viewer, {page, tileOrigin: "http://127.0.0.1:8080"});
+    page.searchParams.set("tile_origin", "http://tiles.test/");
+    await check(viewer, {page, tileOrigin: "http://tiles.test"});
   }
 };

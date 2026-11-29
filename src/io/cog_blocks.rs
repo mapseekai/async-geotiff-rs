@@ -1,6 +1,23 @@
 //! Bounded foreground block fetch/decode and best-effort ring prefetch.
 
-use super::*;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+#[cfg(feature = "perf-tracing")]
+use std::time::{Duration, Instant};
+
+use async_tiff::reader::ObjectReader;
+use async_tiff::ImageFileDirectory;
+
+use crate::blocking::CpuLimiter;
+use crate::error::{AgError, AgResult};
+use crate::io::block_cache::{
+    BlockCache, BlockKey, BlockKind, Claim, DecodedBlock, InflightGuard, PendingBlock,
+};
+use crate::io::window::{IfdInfo, ValidatedIfdInfo};
+#[cfg(feature = "perf-tracing")]
+use crate::perf::duration_ms;
+
+use super::{CogReader, MAX_PREFETCH_TASKS};
 
 /// Block coordinates of the `ring`-wide frame around the inclusive tile range
 /// `(tx0..=tx1, ty0..=ty1)`, clamped to the IFD's tile grid and excluding the
@@ -54,7 +71,7 @@ fn block_decode_error(error: Arc<AgError>) -> AgError {
 
 /// Validate declared compressed ranges before async-tiff indexes their arrays
 /// or constructs unchecked offset+length ranges, and before any store fetch.
-pub(super) fn validate_compressed_ranges(
+fn validate_compressed_ranges(
     ifd: &ImageFileDirectory,
     coords: &[(usize, usize)],
     max_bytes: u64,
@@ -155,12 +172,12 @@ pub(super) async fn prefetch_blocks(
     work_budget: &crate::resource::WorkBudget,
     metadata_guard: &Arc<Vec<crate::resource::WorkReservation>>,
 ) {
-    if let Err(error) = validate_compressed_ranges(ifd, coords, max_compressed_bytes) {
-        tracing::debug!(%error, "block prefetch ranges rejected");
-        return;
-    }
-    let Ok(estimate) = block_work_bytes(ifd, coords, max_compressed_bytes) else {
-        return;
+    let estimate = match block_work_bytes(ifd, coords, max_compressed_bytes) {
+        Ok(estimate) => estimate,
+        Err(error) => {
+            tracing::debug!(%error, "block prefetch rejected");
+            return;
+        }
     };
     let Ok(work) = work_budget.try_reserve(estimate) else {
         return;
@@ -232,6 +249,8 @@ impl CogReader {
     /// Resolve every `(tx, ty)` in `coords` to a decoded block. Probes the
     /// shared cache first, issues ONE coalesced `fetch_tiles` for the misses,
     /// then decodes each miss exactly once via the cache's single-flight.
+    /// `read_window` has already checked this IFD and these coordinates with
+    /// `block_work_bytes` before reserving `work`. Each fetch is a subset.
     pub(super) async fn blocks_for(
         &self,
         level: usize,
@@ -240,7 +259,6 @@ impl CogReader {
         coords: &[(usize, usize)],
         work: &crate::resource::WorkReservation,
     ) -> AgResult<Vec<Arc<DecodedBlock>>> {
-        validate_compressed_ranges(ifd, coords, self.max_window_bytes)?;
         #[cfg(feature = "perf-tracing")]
         let started = Instant::now();
         let mut keys = Vec::with_capacity(coords.len());

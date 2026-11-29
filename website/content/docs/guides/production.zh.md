@@ -42,7 +42,7 @@ weight: 30
 use std::sync::Arc;
 
 use async_geotiff::CpuLimiter;
-use async_geotiff::io::cog::CogReader;
+use async_geotiff::io::CogReader;
 use async_geotiff::tiler::Tiler;
 
 let cpu = CpuLimiter::new(8);

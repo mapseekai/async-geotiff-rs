@@ -19,6 +19,7 @@ use crate::request::{
     DEFAULT_REQUEST_TIMEOUT,
 };
 use crate::style::params::compile_cached;
+use crate::style::raster;
 use crate::style::TileStyle;
 use crate::tms::{TileCoord, Tms};
 
@@ -71,6 +72,7 @@ struct ReadyPlan {
     row: i64,
     w: u64,
     h: u64,
+    source_bands: u64,
     /// The window is an exact integer-aligned identity crop — skip the warp.
     passthrough: bool,
     dst_crs: crate::crs::Crs,
@@ -195,12 +197,13 @@ impl Tiler {
             self.reader.pick_overview(target_gsd)
         };
 
-        let level_tr = self.reader.level_transform(level)?;
+        let (ifd, level_tr, level_gsd) = self.reader.level_geometry(level)?;
+        let (iw, ih) = (ifd.image_width(), ifd.image_height());
+        let source_bands = u64::from(ifd.samples_per_pixel());
         let (rc, rr, rw, rh) = level_tr
             .window_for_bbox(&bbox_in_src)
             .ok_or_else(|| AgError::Warp("source pixel window is non-finite, out of range, or its GeoTransform is not invertible".into()))?;
         let same_crs = self.reader.src_crs() == &dst_crs;
-        let level_gsd = self.reader.level_gsd(level).unwrap_or(target_gsd);
         let res_matches = level_gsd > 0.0 && ((target_gsd - level_gsd).abs() / level_gsd) < 0.01;
         let aligned = same_crs && res_matches;
         let ts = style.tilesize as usize;
@@ -214,23 +217,22 @@ impl Tiler {
         // convolution and the halo below on an otherwise identical grid.
         if aligned && kernel != crate::warp::resampler::Resampling::CubicSpline {
             if let Some((pc, pr)) = Self::passthrough_window(&level_tr, &dst_bbox, ts) {
-                if let Ok((iw, ih)) = self.reader.level_dimensions(level) {
-                    let in_bounds = pc >= 0
-                        && pr >= 0
-                        && (pc as u64 + ts as u64) <= iw as u64
-                        && (pr as u64 + ts as u64) <= ih as u64;
-                    if in_bounds {
-                        return Ok(Some(ReadyPlan {
-                            level,
-                            col: pc,
-                            row: pr,
-                            w: ts as u64,
-                            h: ts as u64,
-                            passthrough: true,
-                            dst_crs,
-                            dst_bbox,
-                        }));
-                    }
+                let in_bounds = pc >= 0
+                    && pr >= 0
+                    && (pc as u64 + ts as u64) <= u64::from(iw)
+                    && (pr as u64 + ts as u64) <= u64::from(ih);
+                if in_bounds {
+                    return Ok(Some(ReadyPlan {
+                        level,
+                        col: pc,
+                        row: pr,
+                        w: ts as u64,
+                        h: ts as u64,
+                        source_bands,
+                        passthrough: true,
+                        dst_crs,
+                        dst_bbox,
+                    }));
                 }
             }
         }
@@ -252,7 +254,7 @@ impl Tiler {
             rh.checked_add(2 * halo as u64)
                 .ok_or_else(|| AgError::Warp("height halo overflow".into()))?,
         );
-        let (col, row, w, h) = self.clamp_window(level, raw.0, raw.1, raw.2, raw.3)?;
+        let (col, row, w, h) = Self::clamp_window((iw, ih), raw.0, raw.1, raw.2, raw.3)?;
         if w == 0 || h == 0 {
             return Ok(None);
         }
@@ -262,6 +264,7 @@ impl Tiler {
             row,
             w,
             h,
+            source_bands,
             passthrough: false,
             dst_crs,
             dst_bbox,
@@ -308,12 +311,12 @@ impl Tiler {
         context: &RequestContext,
     ) -> AgResult<Option<Arc<ImageData>>> {
         context.check()?;
-        compile_cached(style).await?;
-        self.check_raster_source()?;
+        raster::check_source_alpha(&self.reader)?;
         let Some(plan) = self.plan_tile_async(coord, style, context).await? else {
             return Ok(None);
         };
-        let bands = u64::from(self.reader.data_ifd(plan.level)?.samples_per_pixel())
+        let bands = plan
+            .source_bands
             .max(style.raster.mosaic_band_count() as u64);
         let bytes = tile_work_bytes(plan.w, plan.h, bands, u64::from(style.tilesize))?;
         let context = &context.with_work(self.work_budget.try_reserve(bytes)?);
@@ -381,30 +384,6 @@ impl Tiler {
             .await
     }
 
-    pub(crate) fn check_raster_source(&self) -> AgResult<()> {
-        {
-            use async_tiff::tags::ExtraSamples;
-            for level in 0..self.reader.level_count() {
-                if self
-                    .reader
-                    .data_ifd(level)?
-                    .extra_samples()
-                    .is_some_and(|extras| {
-                        extras.iter().any(|sample| {
-                            matches!(
-                                sample,
-                                ExtraSamples::AssociatedAlpha | ExtraSamples::UnassociatedAlpha
-                            )
-                        })
-                    })
-                {
-                    return Err(AgError::query("source_alpha", "Raster Style requires preserved fractional Alpha; this reader currently exposes a boolean mask"));
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub(crate) async fn tile_in_request(
         &self,
         coord: TileCoord,
@@ -412,7 +391,7 @@ impl Tiler {
         context: &RequestContext,
     ) -> AgResult<Option<Bytes>> {
         context.check()?;
-        self.check_raster_source()?;
+        raster::check_source_alpha(&self.reader)?;
         style.raster.statistics.check_scope(false)?;
         #[cfg(feature = "perf-tracing")]
         let started = Instant::now();
@@ -439,8 +418,7 @@ impl Tiler {
         } else {
             compiled.raster.clone()
         };
-        let bands = u64::from(self.reader.data_ifd(plan.level)?.samples_per_pixel());
-        let bytes = tile_work_bytes(plan.w, plan.h, bands, u64::from(style.tilesize))?;
+        let bytes = tile_work_bytes(plan.w, plan.h, plan.source_bands, u64::from(style.tilesize))?;
         let context = &context.with_work(self.work_budget.try_reserve(bytes)?);
         #[cfg(feature = "perf-tracing")]
         let planned = started.elapsed();
@@ -612,24 +590,20 @@ impl Tiler {
     /// Clamp pixel window to the IFD extent; returns (0, 0, 0, 0)-equivalent
     /// when the window is fully outside.
     fn clamp_window(
-        &self,
-        level: usize,
+        (iw, ih): (u32, u32),
         col: i64,
         row: i64,
         w: u64,
         h: u64,
     ) -> AgResult<(i64, i64, u64, u64)> {
-        let ifd = self.reader.data_ifd(level)?;
-        let iw = ifd.image_width() as i64;
-        let ih = ifd.image_height() as i64;
         let col_end = col
             .checked_add_unsigned(w)
             .ok_or_else(|| AgError::Warp("source column endpoint out of range".into()))?
-            .min(iw);
+            .min(i64::from(iw));
         let row_end = row
             .checked_add_unsigned(h)
             .ok_or_else(|| AgError::Warp("source row endpoint out of range".into()))?
-            .min(ih);
+            .min(i64::from(ih));
         let col = col.max(0);
         let row = row.max(0);
         let w = (col_end - col).max(0) as u64;

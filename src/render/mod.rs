@@ -1,6 +1,7 @@
 pub mod colormap;
 pub mod encode;
 pub mod expression;
-pub mod pipeline;
+mod pipeline;
 
+#[doc(inline)]
 pub use pipeline::{render, CompiledTileStyle};

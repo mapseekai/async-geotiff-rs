@@ -25,7 +25,7 @@ use async_geotiff::mosaic::{MosaicJsonSource, MosaicTiler};
 use async_geotiff::request::{RequestLimiter, RequestOptions};
 use async_geotiff::resource::WorkBudget;
 use async_geotiff::style::{TileFormat, TileStyle};
-use async_geotiff::tiler::{Tiler, TilerConfig};
+use async_geotiff::tiler::Tiler;
 use async_geotiff::tms::{TileCoord, TileMatrixSet};
 use async_geotiff::CpuLimiter;
 
@@ -200,8 +200,6 @@ pub struct AppState {
     /// process is bound to a single CPU budget instead of one semaphore per
     /// cached dataset (which oversubscribes cores under load).
     cpu_limiter: CpuLimiter,
-    max_decode_tasks: usize,
-    max_tile_tasks: usize,
     prefetch_ring: u8,
     slow_tile_ms: Option<u64>,
     request_slots: Arc<tokio::sync::Semaphore>,
@@ -240,8 +238,6 @@ impl AppState {
             tilers: moka::future::Cache::new(64),
             block_cache,
             cpu_limiter: CpuLimiter::default(),
-            max_decode_tasks: ReaderConfig::default().max_decode_tasks,
-            max_tile_tasks: TilerConfig::default().max_blocking_tasks,
             prefetch_ring: ReaderConfig::default().prefetch_ring,
             slow_tile_ms: None,
             request_slots: Arc::new(tokio::sync::Semaphore::new(64)),
@@ -282,12 +278,10 @@ impl AppState {
         prefetch_ring: u8,
         slow_tile_ms: Option<u64>,
     ) -> Self {
-        self.max_decode_tasks = max_decode_tasks.max(1);
-        self.max_tile_tasks = max_tile_tasks.max(1);
         self.prefetch_ring = prefetch_ring;
         // Resize the shared budget to cover the larger of the two phases; every
         // per-dataset reader+tiler draws from this one limiter.
-        self.cpu_limiter = CpuLimiter::new(self.max_decode_tasks.max(self.max_tile_tasks));
+        self.cpu_limiter = CpuLimiter::new(max_decode_tasks.max(max_tile_tasks));
         self.slow_tile_ms = slow_tile_ms;
         self.tilers.invalidate_all();
         self
@@ -313,27 +307,19 @@ impl AppState {
             if !self.datasets.iter().any(|d| d == name) {
                 return Err(AgError::Tiff(format!("unknown dataset: {name}")));
             }
-            let url = self.dataset_url(name)?;
-            // The dataset name identifies this reader's blocks in the shared cache.
-            let mut cfg = ReaderConfig::default();
-            cfg.source_id = name.to_string();
-            cfg.block_cache = Arc::clone(&self.block_cache);
-            cfg.max_decode_tasks = self.max_decode_tasks;
-            cfg.prefetch_ring = self.prefetch_ring;
-            // Inject the one shared CPU limiter so every dataset's reader+tiler
-            // shares a single process-wide CPU budget instead of building its
-            // own semaphore per cached dataset.
-            cfg.cpu_limiter = Some(self.cpu_limiter.clone());
-            let requests = self.requests.clone();
             return self
                 .get_or_open_dataset(name, async move {
+                    let url = self.dataset_url(name)?;
                     let reader = CogReader::builder()
-                        .reader_config(cfg)
+                        .source_id(name)
+                        .block_cache(Arc::clone(&self.block_cache))
+                        .cpu_limiter(self.cpu_limiter.clone())
+                        .prefetch_ring(self.prefetch_ring)
                         .open_http(&url)
                         .await?;
-                    // `Tiler::new` inherits the reader's (now shared) limiter.
+                    // `Tiler::new` inherits the shared CPU limiter from its reader.
                     Ok(Arc::new(
-                        Tiler::new(Arc::new(reader)).with_request_limiter(requests),
+                        Tiler::new(Arc::new(reader)).with_request_limiter(self.requests.clone()),
                     ))
                 })
                 .await;
@@ -349,7 +335,7 @@ impl AppState {
         open: impl Future<Output = AgResult<Arc<Tiler>>>,
     ) -> AgResult<Arc<Tiler>> {
         self.tilers
-            .try_get_with(name.to_owned(), open)
+            .try_get_with_by_ref(name, open)
             .await
             .map_err(|error| match error.as_ref() {
                 AgError::ResourceLimit(message) => {
@@ -1201,8 +1187,9 @@ mod tests {
             "mosaicjson": "0.0.3", "minzoom": 0, "maxzoom": 1,
             "tiles": {"": [asset]}
         });
+        let source: MosaicJsonSource = document.to_string().parse().unwrap();
         Arc::new(
-            MosaicTiler::builder(MosaicJsonSource::from_str(&document.to_string()).unwrap())
+            MosaicTiler::builder(source)
                 .http_policy(async_geotiff::mosaic::HttpAccessPolicy::permissive())
                 .build(),
         )
@@ -1399,7 +1386,8 @@ mod tests {
             "mosaicjson": "0.0.3", "minzoom": 0, "maxzoom": 1, "tiles": {"": [asset]}
         });
         // The default access policy rejects loopback before any origin network access.
-        let mosaic = MosaicTiler::new(MosaicJsonSource::from_str(&document.to_string()).unwrap());
+        let source: MosaicJsonSource = document.to_string().parse().unwrap();
+        let mosaic = MosaicTiler::new(source);
         let state = AppState::new(
             None,
             None,
@@ -1537,7 +1525,8 @@ mod tests {
         let x = (((w + e) / 2. + 180.) / 360. * grid).floor() as u32;
         let lat = ((s + n) / 2.).to_radians();
         let y = ((1. - lat.tan().asinh() / std::f64::consts::PI) / 2. * grid).floor() as u32;
-        let source = MosaicJsonSource::from_str(r#"{"mosaicjson":"0.0.3","minzoom":1,"maxzoom":1,"quadkey_zoom":1,"tiles":{"0":["a","b"],"1":["a","b"],"2":["a","b"],"3":["a","b"]}}"#).unwrap();
+        let document = r#"{"mosaicjson":"0.0.3","minzoom":1,"maxzoom":1,"quadkey_zoom":1,"tiles":{"0":["a","b"],"1":["a","b"],"2":["a","b"],"3":["a","b"]}}"#;
+        let source: MosaicJsonSource = document.parse().unwrap();
         let mosaic = MosaicTiler::builder(source)
             .backend(async_geotiff::mosaic::Backend::Store(store))
             .build();
@@ -1762,7 +1751,7 @@ mod tests {
             None,
             None,
             vec![name.into()],
-            "http://127.0.0.1",
+            "unused on cache hit",
             Arc::new(BlockCache::new(Default::default())),
         );
         for (error, status) in [
@@ -1796,6 +1785,8 @@ mod tests {
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&reopened, &tiler));
+        let cached = state.tiler_for(Some(name)).await.unwrap();
+        assert!(Arc::ptr_eq(&cached, &tiler));
     }
 
     #[test]

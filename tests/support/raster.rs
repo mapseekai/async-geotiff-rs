@@ -2,7 +2,7 @@ use async_geotiff::{
     bounds::{Bbox, GeoTransform},
     crs::Crs,
     pixel::{ImageData, PixelData},
-    render::pipeline::render,
+    render::render,
     style::{compile, TileStyle},
 };
 use ndarray::Array3;

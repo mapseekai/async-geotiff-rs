@@ -386,7 +386,6 @@ impl<S: MosaicSource> MosaicTiler<S> {
         } else {
             compiled.raster.clone()
         };
-        let mut fed = 0usize;
         let mut retained_bytes = 0usize;
         // First usually needs only one STAC scene. Check coverage before opening
         // the next asset instead of speculatively downloading a whole chunk.
@@ -421,9 +420,7 @@ impl<S: MosaicSource> MosaicTiler<S> {
                         })?;
                     let reservation = self.work_budget.try_reserve(bytes)?;
                     let child = context.with_work(reservation.clone());
-                    let tiler = Tiler::new(reader)
-                        .with_request_limiter(self.requests.clone())
-                        .with_work_budget(self.work_budget.clone());
+                    let tiler = Tiler::new(reader);
                     let img = tiler.warp_tile_in_request(coord, style, &child).await?;
                     Ok::<_, AgError>((img, reservation))
                 }
@@ -474,38 +471,30 @@ impl<S: MosaicSource> MosaicTiler<S> {
                 let permit = self.pool.cpu_limiter().acquire().await?;
                 let taken = reducer.take();
                 let cancellation = context.clone();
-                let (next, added) = tokio::task::spawn_blocking(move || {
+                reducer = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
                     let _chunk_work = chunk_work;
                     cancellation.check()?;
-                    let mut r = taken;
-                    let mut added = 0usize;
+                    let mut reducer = taken;
                     for img in imgs {
                         cancellation.check()?;
-                        match r.as_mut() {
-                            Some(r) => r.feed(&img)?,
+                        match reducer.as_mut() {
+                            Some(reducer) => reducer.feed(&img)?,
                             None => {
-                                let reducer = Reducer::new_raster(selection, raster_rank);
-                                r = Some(reducer.feed(&img)?);
+                                reducer =
+                                    Some(Reducer::new_raster(selection, raster_rank).feed(&img)?);
                             }
                         }
-                        added += 1;
                     }
-                    Ok::<_, AgError>((r, added))
+                    Ok::<_, AgError>(reducer)
                 })
                 .await
                 .map_err(|e| AgError::Mosaic(format!("reduce join: {e}")))??;
-                reducer = next;
-                fed += added;
             }
 
             if reducer.as_ref().is_some_and(|reducer| reducer.is_done()) {
                 break;
             }
-        }
-
-        if fed == 0 {
-            return Ok(None);
         }
 
         let Some(reducer) = reducer else {
@@ -520,7 +509,7 @@ impl<S: MosaicSource> MosaicTiler<S> {
         let bytes = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             cancellation.check()?;
-            let img = reducer.finish()?;
+            let img = reducer.finish();
             cancellation.check()?;
             raster.render_mosaic(&img, compiled.format)
         })

@@ -258,6 +258,36 @@ async fn first_stops_before_unneeded_assets() {
 }
 
 #[tokio::test]
+async fn mosaic_distinguishes_uncovered_tiles_from_nodata() {
+    let store = Arc::new(InMemory::new());
+    store
+        .put(
+            &ObjectPath::from("nodata"),
+            world_fixture(0.0, Some([0, 0, 0])).into(),
+        )
+        .await
+        .unwrap();
+    let mosaic = MosaicTiler::builder(Fixed(vec![AssetRef {
+        url: "nodata".into(),
+        source_id: "nodata".into(),
+        bbox: Bbox::new(-180.0, -90.0, 0.0, 90.0),
+    }]))
+    .backend(Backend::Store(store))
+    .build();
+    let style = mosaic_style(PixelSelection::First, &TileStyle::default());
+    let outside = TileCoord {
+        z: 1,
+        x: 3,
+        ..coord()
+    };
+    assert!(mosaic.tile(outside, &style).await.unwrap().is_none());
+
+    let bytes = mosaic.tile(coord(), &style).await.unwrap().unwrap();
+    let rgba = image::load_from_memory(&bytes).unwrap().to_rgba8();
+    assert!(rgba.pixels().all(|pixel| pixel[3] == 0));
+}
+
+#[tokio::test]
 async fn first_propagates_failure_when_coverage_is_incomplete() {
     let store = Arc::new(InMemory::new());
     store
@@ -396,7 +426,8 @@ async fn statistical_mosaic_preserves_index_coverage() {
         )
         .await
         .unwrap();
-    let source=MosaicJsonSource::from_str(r#"{"mosaicjson":"0.0.3","minzoom":1,"maxzoom":10,"quadkey_zoom":1,"bounds":[-180,-90,0,90],"tiles":{"0":["audit-mosaic-coverage"]}}"#).unwrap();
+    let doc = r#"{"mosaicjson":"0.0.3","minzoom":1,"maxzoom":10,"quadkey_zoom":1,"bounds":[-180,-90,0,90],"tiles":{"0":["audit-mosaic-coverage"]}}"#;
+    let source: MosaicJsonSource = doc.parse().unwrap();
     let tiler = MosaicTiler::builder(source)
         .backend(Backend::Store(store))
         .build();
@@ -438,7 +469,7 @@ async fn statistical_mosaic_rejects_partitioned_collection() {
     };
     for (zoom, key) in [(0, ""), (1, "0")] {
         let document = serde_json::json!({"mosaicjson":"0.0.3","minzoom":0,"maxzoom":10,"quadkey_zoom":zoom,"bounds":[-180,-90,0,90],"tiles":{key:["constant"]}});
-        let source = MosaicJsonSource::from_str(&document.to_string()).unwrap();
+        let source: MosaicJsonSource = document.to_string().parse().unwrap();
         let tiler = MosaicTiler::builder(source)
             .backend(Backend::Store(store.clone()))
             .build();

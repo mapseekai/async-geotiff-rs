@@ -197,6 +197,7 @@
       </span>
     </form>
     <script src="https://cdn.jsdelivr.net/npm/ol@9.2.4/dist/ol.js"></script>
+    <script src="raster-style-params.js"></script>
     <script>
       const ORIGIN = window.location.origin;
       // Path extension and Raster Style raster:tile.format must agree.
@@ -309,34 +310,6 @@
           .forEach((v) => p.append(name, v));
       }
       let datasetBands = 1;
-      function protocolParams(params) {
-        params.set("version", "3.0");
-        const expression = params.get("expression");
-        if (!expression && !params.has("bidx")) {
-          const bands = c.colormap.value || datasetBands < 3 ? [1] : [1,2,3];
-          for (const band of bands) params.append("bidx", String(band));
-        }
-        const count = expression ? expression.split(";").length : params.getAll("bidx").length;
-        params.set("type", count === 3 ? "rgb" : (c.colormap.value ? "pseudocolor" : "gray"));
-        if (count === 3) params.delete("colormap_name");
-        params.set("method", c.stretch.value);
-        params.set("opacity", c.opacity.value);
-        if (count === 1 && params.getAll("rescale").length > 1) {
-          const first = params.get("rescale"); params.delete("rescale"); params.append("rescale", first);
-        }
-        const tile = {format: c.format.value || "png"};
-        if (tile.format === "webp") tile.lossless = true;
-        tile.tilesize = Number(c.tilesize.value || "256");
-        const fields = {};
-        const declarations = [];
-        fields["raster:tile"] = tile;
-        declarations.push("https://mapseekai.github.io/raster-style/extensions/raster/tile/v1.0.0/schema.json");
-        params.set("extensions", JSON.stringify(declarations));
-        params.set("extension_fields", JSON.stringify(fields));
-        params.sort();
-        return params;
-      }
-
       function tileUrl() {
         const p = new URLSearchParams();
         if (c.dataset.value) p.set("dataset", c.dataset.value);
@@ -355,7 +328,7 @@
         p.set("_v", String(styleVersion));
         // Match the path extension to the Raster Style format parameter.
         const ext = (c.format.value || "png");
-        return `${ORIGIN}${TILE_BASE}.${ext}?${protocolParams(p).toString().replace(/\+/g, "%20")}`;
+        return `${ORIGIN}${TILE_BASE}.${ext}?${rasterStyleParams(p, c, datasetBands).toString().replace(/\+/g, "%20")}`;
       }
 
       const cogLayer = new ol.layer.Tile({

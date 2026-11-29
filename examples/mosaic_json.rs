@@ -2,8 +2,7 @@
 //!
 //! `MosaicJsonSource` is the crate's built-in read-only consumer of a
 //! pre-built cogeo-mosaic MosaicJSON (a `quadkey -> [cog_url]` index).
-//! "Loading a mosaic" is just: get the JSON text (file, HTTP, embedded),
-//! hand it to `MosaicJsonSource::from_str`, wrap it in a `MosaicTiler`.
+//! Parse the JSON text as a `MosaicJsonSource` and pass it to a `MosaicTiler`.
 //!
 //! Run with the bundled sample:
 //!   cargo run --example mosaic_json --features mosaic
@@ -67,7 +66,7 @@ async fn main() -> AgResult<()> {
         }
     };
 
-    let source = MosaicJsonSource::from_str(&json)?;
+    let source: MosaicJsonSource = json.parse()?;
     let b = source.bounds();
     println!(
         "mosaic loaded — bounds [w={}, s={}, e={}, n={}]",
