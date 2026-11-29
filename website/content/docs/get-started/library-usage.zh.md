@@ -108,5 +108,18 @@ let second = CogReader::builder()
     .await?;
 ```
 
-共享同一缓存的 reader 共用默认 512 MiB 预算。源 ID 是缓存键的一部分，只有相同逻辑
-COG 才应复用同一个 ID。
+共享同一缓存的 reader 共用默认 512 MiB 的驻留解码块容量。源 ID 是缓存键的一部分，
+只有同一个逻辑 COG 才应复用该 ID。
+
+直接调用 `BlockCache::try_get_with` 时，用 `as_ref()` 查看返回的 `Arc<AgError>`。
+等待同一个初始化操作的并发调用者会收到同一个错误，其中保留原有的错误来源。
+初始化失败后可以重试同一个键。
+
+## 对栅格波段采样 {#sample-band}
+
+使用 `async_geotiff::warp::resampler` 下的底层采样方法时，每个波段调用一次
+`BandView::try_new(values.view(), mask.view())?`。当数值数组与掩膜的行数或列数
+不一致时，构造会返回 `AgError::Warp`。将 `&band` 传给
+`Resampling::sample_masked`、`sample_average`、`sample_average_polygon` 或
+`sample_mode`。没有掩膜时可以用 `BandView::unmasked(values.view())` 构造视图，
+也可以直接用 `Resampling::sample` 做点采样。

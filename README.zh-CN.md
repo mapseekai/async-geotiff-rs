@@ -193,7 +193,10 @@ examples/
 
 CPU 密集型解码、拼接、重投影和渲染通过受信号量限制的 `spawn_blocking` 执行。可以使用 `CogReader::builder()`（例如 `.max_decode_tasks(n)`、`.block_cache(cache)`，再调用 `.open_http(url)` / `.open_object_store(store, key)` / `.open(reader)`）调整解码并发；使用 `Tiler::with_config` 与 `async_geotiff::tiler::TilerConfig` 调整重投影和渲染并发。默认使用主机可用并行度，并将 0 限制为至少一个 permit。
 
-解码后的原生瓦片块使用共享 `Arc<BlockCache>` 缓存，默认预算为 **512 MB**。`ReaderConfig` 携带调用方提供的 `source_id`（缓存键前缀）和 `block_cache`；多个 reader 应共享同一个 `block_cache`，但使用不同的 `source_id`，从而把所有数据集的解码内存限制在一个预算内。`MosaicTiler` 会通过 `ReaderPool` 自动完成这件事。
+共享 `Arc<BlockCache>` 按驻留的解码块计账，默认容量为 **512 MiB**。为各 reader
+设置同一个 `ReaderConfig::block_cache` 和不同的 `ReaderConfig::source_id`，即可共享
+该容量。`MosaicTiler` 通过 `ReaderPool` 共享缓存。正在读取的数据、解码缓冲区及其他
+进行中的工作由独立的 `WorkBudget` 计账。
 
 ### 性能说明
 

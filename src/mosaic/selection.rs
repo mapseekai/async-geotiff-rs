@@ -56,8 +56,8 @@ pub struct Reducer<State = EmptyReducer> {
     acc: Option<Array3<f64>>,
     /// `(h, w)` validity of `acc`, `true = valid`.
     acc_mask: Option<Array2<bool>>,
-    /// Mean only: per-band finite-sample count, parallel to `acc` (the mean).
-    count: Option<Array3<u32>>,
+    /// Mean only: the number of valid tuples at each pixel.
+    count: Option<Array2<u32>>,
     /// Median only: every fed image's `(bands,h,w)` + mask.
     stack: Vec<(Array3<f64>, Array2<bool>)>,
     /// First only: pixels still invalid, for O(1) [`Self::is_done`]. `usize::MAX`
@@ -173,7 +173,7 @@ impl<State> Reducer<State> {
         }
         // (bands, h, w), borrowed for F64.
         let arr = img.pixels.as_f64();
-        // Normalize declared numeric nodata once for every selection method.
+        // Normalize whole-tuple validity once for every selection method.
         let normalized_mask = Array2::from_shape_fn((shape.1, shape.2), |(r, c)| {
             valid(img.mask.as_ref(), r, c)
                 && (0..shape.0).all(|b| {
@@ -191,7 +191,10 @@ impl<State> Reducer<State> {
             PixelSelection::First => self.feed_first(arr, m),
             PixelSelection::Highest => self.feed_extreme(arr, m, true),
             PixelSelection::Lowest => self.feed_extreme(arr, m, false),
-            PixelSelection::Mean => self.feed_mean(&arr, m),
+            PixelSelection::Mean => {
+                self.feed_mean(&arr, &normalized_mask);
+                Ok(())
+            }
             PixelSelection::Median => {
                 if let Some((first, _)) = self.stack.first() {
                     debug_assert_eq!(
@@ -262,77 +265,49 @@ impl<State> Reducer<State> {
         Ok(())
     }
 
-    /// Streaming mean: keep a running per-band `sum` (in `acc`) and finite-sample
-    /// `count`, instead of stacking every asset's full array. Memory is O(1) in
-    /// the number of assets. A pixel is valid (`acc_mask`) if ANY asset marks it
-    /// valid; per band, only finite samples contribute — matching the previous
-    /// stack aggregation exactly.
-    fn feed_mean(&mut self, arr: &Array3<f64>, m: Option<&Array2<bool>>) -> AgResult<()> {
+    /// Update each band's running mean using the pixel's shared tuple count.
+    fn feed_mean(&mut self, arr: &Array3<f64>, mask: &Array2<bool>) {
         let (bands, h, w) = arr.dim();
-        let (sum, count, am) = match (&mut self.acc, &mut self.count, &mut self.acc_mask) {
-            (Some(sum), Some(count), Some(am)) => {
-                debug_assert_eq!(
-                    sum.dim(),
-                    arr.dim(),
-                    "mosaic assets must be homogeneous (same shape)"
-                );
-                (sum, count, am)
-            }
-            _ => {
-                self.acc = Some(Array3::<f64>::zeros((bands, h, w)));
-                self.count = Some(Array3::<u32>::zeros((bands, h, w)));
-                self.acc_mask = Some(Array2::from_elem((h, w), false));
-                (
-                    self.acc.as_mut().unwrap(),
-                    self.count.as_mut().unwrap(),
-                    self.acc_mask.as_mut().unwrap(),
-                )
-            }
-        };
-        let plane = h * w;
-        let mask_slice = match m {
-            None => Some(None),
-            Some(mask) => mask.as_slice().map(Some),
-        };
-        if let (Some(sum), Some(count), Some(am), Some(arr), Some(mask)) = (
-            sum.as_slice_mut(),
+        let mean = self.acc.get_or_insert_with(|| Array3::zeros((bands, h, w)));
+        let count = self.count.get_or_insert_with(|| Array2::zeros((h, w)));
+        let acc_mask = self
+            .acc_mask
+            .get_or_insert_with(|| Array2::from_elem((h, w), false));
+
+        if let (Some(mean), Some(count), Some(acc_mask), Some(arr), Some(mask)) = (
+            mean.as_slice_mut(),
             count.as_slice_mut(),
-            am.as_slice_mut(),
+            acc_mask.as_slice_mut(),
             arr.as_slice(),
-            mask_slice,
+            mask.as_slice(),
         ) {
-            for i in 0..plane {
-                if !mask.is_none_or(|mask| mask[i]) {
+            let plane = h * w;
+            for (i, &valid) in mask.iter().enumerate() {
+                if !valid {
                     continue;
                 }
-                am[i] = true;
+                let n = count[i] + 1;
+                count[i] = n;
+                acc_mask[i] = true;
                 for b in 0..bands {
                     let offset = linear_offset(b, plane, i);
-                    let value = arr[offset];
-                    if value.is_finite() {
-                        count[offset] += 1;
-                        sum[offset] = running_mean(sum[offset], value, count[offset]);
-                    }
+                    mean[offset] = running_mean(mean[offset], arr[offset], n);
                 }
             }
         } else {
-            for y in 0..h {
-                for x in 0..w {
-                    if !valid(m, y, x) {
-                        continue;
-                    }
-                    am[[y, x]] = true;
-                    for b in 0..bands {
-                        let v = arr[[b, y, x]];
-                        if v.is_finite() {
-                            count[[b, y, x]] += 1;
-                            sum[[b, y, x]] = running_mean(sum[[b, y, x]], v, count[[b, y, x]]);
-                        }
-                    }
+            for ((y, x), &valid) in mask.indexed_iter() {
+                if !valid {
+                    continue;
+                }
+                let n = count[[y, x]] + 1;
+                count[[y, x]] = n;
+                acc_mask[[y, x]] = true;
+                for b in 0..bands {
+                    let index = [b, y, x];
+                    mean[index] = running_mean(mean[index], arr[index], n);
                 }
             }
         }
-        Ok(())
     }
 
     fn feed_extreme(
@@ -692,27 +667,30 @@ mod tests {
 
     #[test]
     fn non_standard_layout_falls_back_to_indexed_reduction() {
-        let first = Array3::from_shape_vec((2, 2, 2), (0..8).map(f64::from).collect())
-            .unwrap()
-            .permuted_axes([0, 2, 1]);
-        let mask = Array2::from_shape_vec((2, 2), vec![true, false, false, true])
-            .unwrap()
-            .reversed_axes();
-        assert!(first.as_slice().is_none() && mask.as_slice().is_none());
-        let images = vec![
-            image_from_arrays(first, Some(mask)),
-            image_from_arrays(Array3::from_elem((2, 2, 2), 9.0), None),
+        let pixels = ndarray::arr3(&[
+            [[0.0, 1.0], [2.0, 3.0], [4.0, 5.0]],
+            [[6.0, f64::NAN], [8.0, -9999.0], [10.0, 11.0]],
+        ])
+        .permuted_axes([0, 2, 1]);
+        let mask = ndarray::arr2(&[[true, true], [true, true], [false, true]]).reversed_axes();
+        assert!(pixels.as_slice().is_none() && mask.as_slice().is_none());
+        let mut first = image_from_arrays(pixels, Some(mask));
+        first.nodata = Some(-9999.0);
+        let mut images = [
+            first,
+            image_from_arrays(Array3::from_elem((2, 2, 3), 9.0), None),
         ];
         assert_reduction(
             PixelSelection::First,
             &images,
-            &[0.0, 9.0, 9.0, 3.0, 4.0, 9.0, 9.0, 7.0],
+            &[0.0, 2.0, 9.0, 9.0, 9.0, 5.0, 6.0, 8.0, 9.0, 9.0, 9.0, 11.0],
         );
-        assert_reduction(
-            PixelSelection::Median,
-            &images,
-            &[4.5, 9.0, 9.0, 6.0, 6.5, 9.0, 9.0, 8.0],
-        );
+        let expected = [4.5, 5.5, 9.0, 9.0, 9.0, 7.0, 7.5, 8.5, 9.0, 9.0, 9.0, 10.0];
+        assert_reduction(PixelSelection::Mean, &images, &expected);
+        assert_reduction(PixelSelection::Median, &images, &expected);
+
+        images.reverse();
+        assert_reduction(PixelSelection::Mean, &images, &expected);
     }
 
     #[test]

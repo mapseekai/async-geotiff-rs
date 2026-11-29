@@ -9,6 +9,8 @@ use async_tiff::tags::PlanarConfiguration;
 use async_tiff::{Array, ImageFileDirectory, TypedArray};
 use ndarray::{s, Array2, Array3};
 
+const MIXED_TILE_DTYPES: &str = "stitch: mixed dtypes across tiles in one IFD";
+
 fn checked_window_end(offset: i64, len: u64, axis: &'static str) -> AgResult<i64> {
     let len = i64::try_from(len)
         .map_err(|_| AgError::Tiff(format!("{axis} window length exceeds i64")))?;
@@ -205,12 +207,14 @@ pub fn tile_range_for_window(
 }
 
 /// Stitch the fetched tiles (in (tx, ty) iteration order) into a planar
-/// (bands, h, w) buffer cropped to the requested window. The output
-/// `PixelData` variant matches the source dtype — no upcast to f64.
+/// (bands, h, w) buffer cropped to the requested window. Native sample
+/// types retain their [`PixelData`] variant for downstream resizing.
+/// `Int8`, `UInt64`, `Int64`, and `Bool` tiles may be combined and are
+/// converted to `f32`.
 ///
-/// This matters because the downstream warp uses `fast_image_resize` which
-/// has native U8/U16/F32 SIMD paths; an upfront cast to f64 would burn
-/// allocations + a typed loop and then need a second cast back to f32.
+/// # Errors
+/// Returns [`AgError::Tiff`] if tiles mix sample types and any tile uses a
+/// native sample type.
 pub fn stitch<A: Borrow<Array>>(
     arrays: &[A],
     coords: &[(usize, usize)],
@@ -231,9 +235,11 @@ pub fn stitch<A: Borrow<Array>>(
     )
 }
 
-/// Like [`stitch`] but takes a plain-data [`IfdInfo`]; used inside
-/// `spawn_blocking` where holding a `&ImageFileDirectory` would tie the
-/// closure to `self`. The two functions share all the per-tile work.
+/// Stitch tiles with checked [`IfdInfo`] dimensions that can be moved into
+/// blocking work. See [`stitch`] for supported sample types.
+///
+/// # Errors
+/// Returns the same dtype mismatch error as [`stitch`].
 pub fn stitch_with_info<A: Borrow<Array>>(
     arrays: &[A],
     coords: &[(usize, usize)],
@@ -254,8 +260,6 @@ pub fn stitch_with_info<A: Borrow<Array>>(
     let col_end = checked_window_end(col_off, width, "column")?;
     let requested = requested_window(col_off, row_off, col_end, row_end);
 
-    // Determine output dtype from the first decoded array. All tiles in an
-    // IFD share dtype, so this is safe.
     let first = arrays
         .first()
         .ok_or_else(|| AgError::Tiff("stitch: no tiles".into()))?
@@ -270,11 +274,7 @@ pub fn stitch_with_info<A: Borrow<Array>>(
                 let tile_row = (*ty as i64) * th;
                 let typed: &[$t] = match arr.data() {
                     TypedArray::$variant(v) => v.as_slice(),
-                    _ => {
-                        return Err(AgError::Tiff(
-                            "stitch: mixed dtypes across tiles in one IFD".into(),
-                        ))
-                    }
+                    _ => return Err(AgError::Tiff(MIXED_TILE_DTYPES.into())),
                 };
                 let shape = arr.shape();
                 // Zero-copy view over the decoded tile's raw slice; `permuted_axes`
@@ -395,7 +395,7 @@ fn stitch_upcast_to_f32<A: Borrow<Array>>(
             TypedArray::Bool(v) => {
                 upcast_owned(v, shape, planar, |&x| if x { 1.0f32 } else { 0.0 })?
             }
-            _ => unreachable!("stitch_upcast_to_f32 called with non-upcast variant"),
+            _ => return Err(AgError::Tiff(MIXED_TILE_DTYPES.into())),
         };
         let s = typed_f32.shape();
         let (a_h, a_w) = (s[1] as i64, s[2] as i64);

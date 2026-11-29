@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::io::SeekFrom;
 use std::path::PathBuf;
 #[cfg(feature = "perf-tracing")]
@@ -193,8 +194,7 @@ pub struct AppState {
     pub mosaic: Option<Mosaic>,
     http_base: String,
     tilers: moka::future::Cache<String, Arc<Tiler>>,
-    /// One decoded-block cache shared by every per-dataset reader, so the
-    /// total decode-memory budget is bounded once instead of per dataset.
+    /// One cache capacity for decoded blocks shared by per-dataset readers.
     block_cache: Arc<BlockCache>,
     /// One CPU-job limiter shared by every per-dataset reader+tiler, so the
     /// process is bound to a single CPU budget instead of one semaphore per
@@ -314,9 +314,7 @@ impl AppState {
                 return Err(AgError::Tiff(format!("unknown dataset: {name}")));
             }
             let url = self.dataset_url(name)?;
-            // Inject the one shared block cache, with the dataset name as the
-            // stable `source_id`, so every dataset's readers draw from a single
-            // bounded decode-memory budget (and re-opens reuse cached blocks).
+            // The dataset name identifies this reader's blocks in the shared cache.
             let mut cfg = ReaderConfig::default();
             cfg.source_id = name.to_string();
             cfg.block_cache = Arc::clone(&self.block_cache);
@@ -328,23 +326,40 @@ impl AppState {
             cfg.cpu_limiter = Some(self.cpu_limiter.clone());
             let requests = self.requests.clone();
             return self
-                .tilers
-                .try_get_with(name.to_string(), async move {
+                .get_or_open_dataset(name, async move {
                     let reader = CogReader::builder()
                         .reader_config(cfg)
                         .open_http(&url)
                         .await?;
                     // `Tiler::new` inherits the reader's (now shared) limiter.
-                    Ok::<_, AgError>(Arc::new(
+                    Ok(Arc::new(
                         Tiler::new(Arc::new(reader)).with_request_limiter(requests),
                     ))
                 })
-                .await
-                .map_err(|e: Arc<AgError>| AgError::Tiff(format!("open dataset {name}: {e}")));
+                .await;
         }
         self.default_tiler
             .clone()
             .ok_or_else(|| AgError::Tiff("no dataset selected and no default COG".into()))
+    }
+
+    async fn get_or_open_dataset(
+        &self,
+        name: &str,
+        open: impl Future<Output = AgResult<Arc<Tiler>>>,
+    ) -> AgResult<Arc<Tiler>> {
+        self.tilers
+            .try_get_with(name.to_owned(), open)
+            .await
+            .map_err(|error| match error.as_ref() {
+                AgError::ResourceLimit(message) => {
+                    AgError::ResourceLimit(format!("open dataset {name}: {message}"))
+                }
+                AgError::Overloaded => AgError::Overloaded,
+                AgError::DeadlineExceeded => AgError::DeadlineExceeded,
+                AgError::Cancelled => AgError::Cancelled,
+                error => AgError::Tiff(format!("open dataset {name}: {error}")),
+            })
     }
 
     fn dataset_url(&self, name: &str) -> AgResult<String> {
@@ -1738,6 +1753,49 @@ mod tests {
         let block_cache = Arc::new(BlockCache::new(async_geotiff::io::CacheConfig::default()));
         let state = AppState::new(None, None, Vec::new(), "http://127.0.0.1:0", block_cache);
         let _router = router(state);
+    }
+
+    #[tokio::test]
+    async fn lazy_dataset_open_errors_keep_http_status_and_allow_retry() {
+        let name = "projected.tif";
+        let state = AppState::new(
+            None,
+            None,
+            vec![name.into()],
+            "http://127.0.0.1",
+            Arc::new(BlockCache::new(Default::default())),
+        );
+        for (error, status) in [
+            (
+                AgError::ResourceLimit("metadata exceeds its budget".into()),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (AgError::Overloaded, StatusCode::SERVICE_UNAVAILABLE),
+            (AgError::DeadlineExceeded, StatusCode::GATEWAY_TIMEOUT),
+            (AgError::Cancelled, StatusCode::REQUEST_TIMEOUT),
+            (
+                std::io::Error::other("reader unavailable").into(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+        ] {
+            let Err(error) = state.get_or_open_dataset(name, async { Err(error) }).await else {
+                panic!("dataset open should fail");
+            };
+            let response = error_response(error);
+            assert_eq!(response.status(), status);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
+
+        let store = Arc::new(
+            object_store::local::LocalFileSystem::new_with_prefix("tests/fixtures").unwrap(),
+        );
+        let reader = CogReader::open_object_store(store, name).await.unwrap();
+        let tiler = Arc::new(Tiler::new(Arc::new(reader)));
+        let reopened = state
+            .get_or_open_dataset(name, async { Ok(Arc::clone(&tiler)) })
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&reopened, &tiler));
     }
 
     #[test]

@@ -28,7 +28,7 @@ cargo run --release --example serve -- "$COG_URL"
 
 ```bash
 curl --fail --output tile.png \
-  'http://127.0.0.1:8080/tiles/WebMercatorQuad/0/0/0.png'
+  'http://127.0.0.1:8080/tiles/WebMercatorQuad/0/0/0.png?version=3.0&type=gray&bidx=1'
 ```
 
 成功时会生成可用任意图像查看器打开的 PNG 文件。合法但完全位于源数据范围之外的

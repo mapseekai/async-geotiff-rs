@@ -117,5 +117,21 @@ let second = CogReader::builder()
     .await?;
 ```
 
-Readers with the same cache share its default 512 MiB budget. The source ID is
-part of the cache key: reuse it only for the same logical COG.
+Readers with the same cache share its default 512 MiB budget for resident
+decoded blocks. Reuse a source ID only for the same logical COG because the ID
+is part of the cache key.
+
+When calling `BlockCache::try_get_with` directly, inspect the returned
+`Arc<AgError>` with `as_ref()`. Concurrent callers waiting on the same
+initializer receive the same error, including its source if present. A failed
+initializer leaves the key available for retry.
+
+## Sample a raster band {#sample-band}
+
+For the low-level kernels under `async_geotiff::warp::resampler`, construct
+`BandView::try_new(values.view(), mask.view())?` once per band. It returns
+`AgError::Warp` if the values and mask have different row or column counts.
+Pass `&band` to `Resampling::sample_masked`, `sample_average`,
+`sample_average_polygon`, or `sample_mode`. For values without a mask, use
+`BandView::unmasked(values.view())` or call `Resampling::sample` directly for
+point sampling.

@@ -102,12 +102,20 @@ debug = true
 strip = false
 
 [[test]]
+name = "io_block_cache"
+path = "tests/io/block_cache.rs"
+
+[[test]]
 name = "io_cog"
 path = "tests/io/cog.rs"
 
 [[test]]
 name = "io_point"
 path = "tests/io/point.rs"
+
+[[test]]
+name = "io_window"
+path = "tests/io/window.rs"
 
 [[test]]
 name = "mosaic"

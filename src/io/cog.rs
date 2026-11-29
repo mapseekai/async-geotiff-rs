@@ -20,7 +20,7 @@ use crate::bounds::{Bbox, GeoTransform};
 use crate::crs::Crs;
 use crate::error::{AgError, AgResult};
 use crate::io::block_cache::{
-    BlockCache, BlockKey, BlockKind, BlockResult, Claim, DecodedBlock, InflightGuard, PendingBlock,
+    BlockCache, BlockKey, BlockKind, Claim, DecodedBlock, InflightGuard, PendingBlock,
 };
 use crate::io::cache::CacheConfig;
 use crate::io::scale_offset::ScaleOffset;
@@ -252,9 +252,10 @@ impl CogReaderBuilder {
         self
     }
 
-    /// Shared decoded-block cache injected by the caller. Inject the same
-    /// `Arc<BlockCache>` into several readers (with distinct `source_id`s) to
-    /// bound them to one memory budget.
+    /// Share one capacity for cached decoded blocks across readers.
+    ///
+    /// Give each reader a distinct `source_id` when you pass the same cache.
+    /// Active work uses a separate [`crate::resource::WorkBudget`].
     pub fn block_cache(mut self, block_cache: Arc<BlockCache>) -> Self {
         self.config.block_cache = block_cache;
         self
