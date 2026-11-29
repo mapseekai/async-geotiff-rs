@@ -114,10 +114,11 @@ impl<S: MosaicSource> MosaicTilerBuilder<S> {
         self
     }
 
-    /// Draw decoded blocks from a caller-supplied shared [`BlockCache`].
-    /// Inject the same `Arc<BlockCache>` here and into your other readers to
-    /// bound the whole process to one decode memory budget and to observe it
-    /// via [`BlockCache::stats`].
+    /// Use a caller-supplied [`BlockCache`] for decoded blocks.
+    ///
+    /// Pass the same cache to other readers to share its capacity for resident
+    /// decoded blocks. Use [`BlockCache::stats`] to monitor the cache.
+    /// Active work uses a separate [`crate::resource::WorkBudget`].
     pub fn block_cache(mut self, block_cache: Arc<BlockCache>) -> Self {
         self.block_cache = Some(block_cache);
         self

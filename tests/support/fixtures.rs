@@ -1,9 +1,34 @@
 // Each integration target compiles only the fixture helpers it uses.
 #![allow(dead_code)]
 
-use async_geotiff::tms::{TileCoord, TileMatrixSet};
-use object_store::{memory::InMemory, path::Path, ObjectStoreExt};
 use std::sync::Arc;
+
+use async_geotiff::tms::{TileCoord, TileMatrixSet};
+use async_tiff::metadata::TiffMetadataReader;
+use async_tiff::reader::ObjectReader;
+use async_tiff::{Array, ImageFileDirectory};
+use object_store::local::LocalFileSystem;
+use object_store::memory::InMemory;
+use object_store::path::Path;
+use object_store::ObjectStoreExt;
+
+pub(crate) async fn decoded_fixture_block(
+    name: &str,
+    ifd_index: usize,
+) -> (ImageFileDirectory, Array) {
+    let store = Arc::new(LocalFileSystem::new_with_prefix(env!("CARGO_MANIFEST_DIR")).unwrap());
+    let reader = ObjectReader::new(store, Path::from(format!("tests/fixtures/{name}")));
+    let mut metadata = TiffMetadataReader::try_open(&reader).await.unwrap();
+    let mut ifds = metadata.read_all_ifds(&reader).await.unwrap();
+    let ifd = ifds.remove(ifd_index);
+    let block = ifd
+        .fetch_tile(0, 0, &reader)
+        .await
+        .unwrap()
+        .decode(&Default::default())
+        .unwrap();
+    (ifd, block)
+}
 
 pub(crate) fn u32_at(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())

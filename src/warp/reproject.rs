@@ -10,7 +10,7 @@ use crate::bounds::{Bbox, GeoTransform};
 use crate::crs::Crs;
 use crate::error::{AgError, AgResult};
 use crate::pixel::{ImageData, PixelData};
-use crate::warp::resampler::Resampling;
+use crate::warp::resampler::{BandView, Resampling};
 
 const WARP_EDGE_EPS: f64 = 1e-9;
 const WARP_GRID_SIZE: usize = 32;
@@ -338,7 +338,10 @@ fn warp_impl(
             .as_ref()
             .or(joint_mask.as_ref())
             .or(src.mask.as_ref());
-        let src_mask_view = source_mask.map(|m| m.view());
+        let band = match source_mask {
+            Some(mask) => BandView::try_new(band_view, mask.view())?,
+            None => BandView::unmasked(band_view),
+        };
         let mut dst_band = out.index_axis_mut(ndarray::Axis(0), output_band);
         dst_band
             .as_slice_mut()
@@ -363,23 +366,12 @@ fn warp_impl(
                             corners[bottom],
                         ];
                         if is_average {
-                            resampling.sample_average_polygon(
-                                band_view,
-                                src_mask_view,
-                                footprint,
-                                f64::NAN,
-                            )
+                            resampling.sample_average_polygon(&band, footprint, f64::NAN)
                         } else {
-                            resampling.sample_mode_polygon(
-                                band_view,
-                                src_mask_view,
-                                footprint,
-                                (sc, sr),
-                                f64::NAN,
-                            )
+                            resampling.sample_mode_polygon(&band, footprint, (sc, sr), f64::NAN)
                         }
                     } else {
-                        resampling.sample_masked(band_view, src_mask_view, sc, sr, f64::NAN)
+                        resampling.sample_masked(&band, sc, sr, f64::NAN)
                     };
                     mask_row[c] &= value.is_finite();
                     band_row[c] = if value.is_finite() { value } else { fill };

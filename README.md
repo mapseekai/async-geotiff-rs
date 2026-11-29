@@ -72,7 +72,7 @@ HTTP serving lives only in `examples/serve.rs`; the library itself does not
 require axum. Downstream applications can use `CogReader`, `Tiler`, or
 `MosaicTiler` directly to read COGs and produce tiles. When reading multiple
 sources, reuse one `Arc<BlockCache>` and give each reader a distinct
-`source_id` so all sources share one decoded-block memory budget.
+`source_id` so all sources share one budget for cached decoded blocks.
 
 ## Optional STAC demo
 
@@ -219,13 +219,12 @@ to tune decode concurrency, and `Tiler::with_config` with
 `async_geotiff::tiler::TilerConfig` to tune warp/render concurrency. Defaults
 use the host's available parallelism and clamp zero to one permit.
 
-Decoded native tile blocks are cached in a shared `Arc<BlockCache>` under one
-byte budget (default **512 MB**). `ReaderConfig` carries a caller-supplied
-`source_id` (the cache key prefix) and the `block_cache`; pass the **same**
-`block_cache` with **distinct** `source_id`s to several readers (e.g. every
-dataset in a server, or every asset in a mosaic) to bound their combined decode
-memory to a single budget instead of one cache per reader. `MosaicTiler` does
-this automatically via its `ReaderPool`.
+The shared `Arc<BlockCache>` accounts for resident decoded blocks against a
+capacity of **512 MiB** by default. Set the same `ReaderConfig::block_cache` and
+a distinct `ReaderConfig::source_id` for each reader to share that capacity.
+`MosaicTiler` shares the cache through its `ReaderPool`. The separate
+`WorkBudget` accounts for active reads, decode buffers, and other work in
+progress.
 
 ### Performance notes
 

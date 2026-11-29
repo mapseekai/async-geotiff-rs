@@ -234,22 +234,13 @@ impl BlockCache {
     /// for decode errors forwarded by the owner.
     pub(crate) async fn await_pending(
         mut rx: PendingBlock,
-    ) -> Result<Option<Arc<DecodedBlock>>, AgError> {
-        if let Some(v) = rx.borrow().clone() {
-            return v
-                .map(Some)
-                .map_err(|e| AgError::Tiff(format!("block decode: {e}")));
-        }
+    ) -> Result<Option<Arc<DecodedBlock>>, Arc<AgError>> {
         loop {
-            if rx.changed().await.is_err() {
-                // Sender dropped without publishing: owner was aborted (client
-                // disconnect or task cancellation). Signal caller to retry.
-                return Ok(None);
+            if let Some(result) = rx.borrow_and_update().clone() {
+                return result.map(Some);
             }
-            if let Some(v) = rx.borrow().clone() {
-                return v
-                    .map(Some)
-                    .map_err(|e| AgError::Tiff(format!("block decode: {e}")));
+            if rx.changed().await.is_err() {
+                return Ok(None);
             }
         }
     }
@@ -279,14 +270,15 @@ impl BlockCache {
     /// Return the cached block for `key`, calling `init` exactly once when
     /// there is no live entry (concurrent requests are coalesced).
     ///
-    /// `init` should produce a raw `DecodedBlock`; this method wraps it in
-    /// `Arc` before insertion so that all callers receive `Arc`-equal
-    /// pointers on a cache hit.
+    /// # Errors
+    ///
+    /// Returns the original initializer error in an `Arc` shared by concurrent
+    /// callers. A failed initializer leaves the key vacant so a later call can retry.
     pub async fn try_get_with(
         &self,
         key: BlockKey,
         init: impl Future<Output = Result<DecodedBlock, AgError>>,
-    ) -> Result<Arc<DecodedBlock>, AgError> {
+    ) -> Result<Arc<DecodedBlock>, Arc<AgError>> {
         // The init future runs only on a miss (moka single-flights it), so
         // counting here counts actual decodes, deduped across concurrent races.
         let counters = Arc::clone(&self.counters);
@@ -299,7 +291,6 @@ impl BlockCache {
                 v
             })
             .await
-            .map_err(|e: Arc<AgError>| AgError::Tiff(format!("block decode: {e}")))
     }
 
     /// Existence check that does NOT touch the hit/miss counters. Used by the
@@ -557,6 +548,23 @@ mod tests {
             matches!(cache.claim(&key).await, Claim::Owned(_)),
             "cancelled slot must be freed for re-claim"
         );
+    }
+
+    #[tokio::test]
+    async fn pending_claim_receives_original_error() {
+        let cache = default_cache();
+        let key = make_key("failed-decode");
+        let Claim::Owned(owner) = cache.claim(&key).await else {
+            panic!("first claim must own the fetch");
+        };
+        let Claim::Pending(waiter) = cache.claim(&key).await else {
+            panic!("second claim must be pending");
+        };
+        let error = Arc::new(AgError::ResourceLimit("decode budget".into()));
+        owner.resolve(Err(Arc::clone(&error)));
+
+        let received = BlockCache::await_pending(waiter).await.err().unwrap();
+        assert!(Arc::ptr_eq(&error, &received));
     }
 
     #[tokio::test]

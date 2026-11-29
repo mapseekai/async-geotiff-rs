@@ -2,6 +2,46 @@
 
 use ndarray::ArrayView2;
 
+use crate::error::{AgError, AgResult};
+
+/// A borrowed raster band with an optional, same-shaped validity mask.
+///
+/// The band and mask may have different strides. A mask value of `true`
+/// marks a valid pixel.
+#[derive(Debug, Clone)]
+#[must_use]
+pub struct BandView<'a> {
+    data: ArrayView2<'a, f64>,
+    mask: Option<ArrayView2<'a, bool>>,
+}
+
+impl<'a> BandView<'a> {
+    /// Borrow a raster band without a validity mask.
+    #[inline]
+    pub fn unmasked(data: ArrayView2<'a, f64>) -> Self {
+        Self { data, mask: None }
+    }
+
+    /// Borrow a raster band with a validity mask for the same pixel grid.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgError::Warp`] if the band and mask differ in rows or columns.
+    pub fn try_new(data: ArrayView2<'a, f64>, mask: ArrayView2<'a, bool>) -> AgResult<Self> {
+        if data.dim() != mask.dim() {
+            return Err(AgError::Warp(format!(
+                "band shape {:?} does not match mask shape {:?}",
+                data.dim(),
+                mask.dim()
+            )));
+        }
+        Ok(Self {
+            data,
+            mask: Some(mask),
+        })
+    }
+}
+
 /// Sampling kernels used when reading or reprojecting a raster grid.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Resampling {
@@ -51,21 +91,16 @@ impl Resampling {
     /// last column/row of the read window.
     #[inline]
     pub fn sample(self, view: ArrayView2<f64>, col: f64, row: f64, fill: f64) -> f64 {
-        self.sample_masked(view, None, col, row, fill)
+        self.sample_masked(&BandView::unmasked(view), col, row, fill)
     }
 
     /// Like [`Self::sample`] but skips invalid neighbours and renormalizes weights.
     /// Cubic/Lanczos retain signed weights, including negative total support.
     /// Zero total support or a non-finite result returns `fill`.
     #[inline]
-    pub fn sample_masked(
-        self,
-        view: ArrayView2<f64>,
-        valid: Option<ArrayView2<bool>>,
-        col: f64,
-        row: f64,
-        fill: f64,
-    ) -> f64 {
+    pub fn sample_masked(self, band: &BandView<'_>, col: f64, row: f64, fill: f64) -> f64 {
+        let view = &band.data;
+        let valid = band.mask.as_ref();
         let (h, w) = (view.shape()[0] as i64, view.shape()[1] as i64);
         if w == 0 || h == 0 {
             return fill;
@@ -211,19 +246,19 @@ impl Resampling {
     /// `rx`/`ry` are half-footprint sizes in source pixels (from the warp
     /// Jacobian). When the footprint is below one source pixel the result
     /// degenerates to nearest. Partial source pixels use overlap area. Averages only
-    /// `valid` pixels; all-invalid (or empty box) returns `fill`.
+    /// valid pixels; all-invalid (or empty box) returns `fill`.
     #[inline]
-    #[allow(clippy::too_many_arguments)]
     pub fn sample_average(
         self,
-        view: ArrayView2<f64>,
-        valid: Option<ArrayView2<bool>>,
+        band: &BandView<'_>,
         sc: f64,
         sr: f64,
         rx: f64,
         ry: f64,
         fill: f64,
     ) -> f64 {
+        let view = &band.data;
+        let valid = band.mask.as_ref();
         let (h, w) = (view.shape()[0], view.shape()[1]);
         if w == 0 || h == 0 {
             return fill;
@@ -236,7 +271,7 @@ impl Resampling {
             return fill;
         }
         if rx < 0.5 && ry < 0.5 {
-            return Self::Nearest.sample_masked(view, valid, sc, sr, fill);
+            return Self::Nearest.sample_masked(band, sc, sr, fill);
         }
         let c_lo = (sc - rx + 0.5).floor().max(0.0) as usize;
         let c_hi = ((sc + rx + 0.5).ceil() as i64).clamp(0, w as i64) as usize;
@@ -244,11 +279,9 @@ impl Resampling {
         let r_hi = ((sr + ry + 0.5).ceil() as i64).clamp(0, h as i64) as usize;
 
         let contig = view.as_slice();
-        let mask_contig = valid.as_ref().and_then(|m| m.as_slice());
+        let mask_contig = valid.and_then(|m| m.as_slice());
         debug_assert!(contig.is_none() || view.is_standard_layout());
-        debug_assert!(valid
-            .as_ref()
-            .is_none_or(|m| mask_contig.is_none() || m.is_standard_layout()));
+        debug_assert!(valid.is_none_or(|m| mask_contig.is_none() || m.is_standard_layout()));
         let mut sum = 0.0;
         let mut scale = 1.0;
         let mut total = 0.0;
@@ -280,8 +313,7 @@ impl Resampling {
     /// Area-weighted sampling of a four-corner source pixel footprint.
     pub fn sample_average_polygon(
         self,
-        view: ArrayView2<f64>,
-        valid: Option<ArrayView2<bool>>,
+        band: &BandView<'_>,
         corners: [(f64, f64); 4],
         fill: f64,
     ) -> f64 {
@@ -303,7 +335,7 @@ impl Resampling {
             .fold(f64::NEG_INFINITY, f64::max);
         let (sc, sr) = ((xmin + xmax) * 0.5, (ymin + ymax) * 0.5);
         if xmax - xmin < 1.0 && ymax - ymin < 1.0 {
-            return Self::Nearest.sample_masked(view, valid, sc, sr, fill);
+            return Self::Nearest.sample_masked(band, sc, sr, fill);
         }
         if corners[0].1 == corners[1].1
             && corners[2].1 == corners[3].1
@@ -311,8 +343,7 @@ impl Resampling {
             && corners[1].0 == corners[2].0
         {
             return self.sample_average(
-                view,
-                valid,
+                band,
                 sc,
                 sr,
                 (xmax - xmin) * 0.5,
@@ -320,6 +351,8 @@ impl Resampling {
                 fill,
             );
         }
+        let view = &band.data;
+        let valid = band.mask.as_ref();
         let (h, w) = view.dim();
         let c0 = (xmin + 0.5).floor().max(0.0) as usize;
         let c1 = (xmax + 0.5).ceil().clamp(0.0, w as f64) as usize;
@@ -399,17 +432,17 @@ impl Resampling {
     /// lie within `[sc-rx, sc+rx] × [sr-ry, sr+ry]` are counted — unlike
     /// `sample_average`, which includes partially-covered edge pixels.
     #[inline]
-    #[allow(clippy::too_many_arguments)]
     pub fn sample_mode(
         self,
-        view: ArrayView2<f64>,
-        valid: Option<ArrayView2<bool>>,
+        band: &BandView<'_>,
         sc: f64,
         sr: f64,
         rx: f64,
         ry: f64,
         fill: f64,
     ) -> f64 {
+        let view = &band.data;
+        let valid = band.mask.as_ref();
         let (h, w) = (view.shape()[0], view.shape()[1]);
         if w == 0 || h == 0 {
             return fill;
@@ -422,14 +455,14 @@ impl Resampling {
             return fill;
         }
         if rx < 0.5 && ry < 0.5 {
-            return Self::Nearest.sample_masked(view, valid, sc, sr, fill);
+            return Self::Nearest.sample_masked(band, sc, sr, fill);
         }
         let c_lo = ((sc - rx).ceil().max(0.0)) as usize;
         let c_hi = ((sc + rx).floor() as i64).min(w as i64 - 1);
         let r_lo = ((sr - ry).ceil().max(0.0)) as usize;
         let r_hi = ((sr + ry).floor() as i64).min(h as i64 - 1);
         if c_hi < 0 || r_hi < 0 {
-            return Self::Nearest.sample_masked(view, valid, sc, sr, fill);
+            return Self::Nearest.sample_masked(band, sc, sr, fill);
         }
         let (c_hi, r_hi) = (c_hi as usize, r_hi as usize);
 
@@ -437,7 +470,7 @@ impl Resampling {
         // bound, leaving an empty box. Fall back to Nearest rather than emit a
         // spurious nodata hole.
         if c_lo > c_hi || r_lo > r_hi {
-            return Self::Nearest.sample_masked(view, valid, sc, sr, fill);
+            return Self::Nearest.sample_masked(band, sc, sr, fill);
         }
 
         mode_from_samples(
@@ -453,8 +486,7 @@ impl Resampling {
     /// Mode counts source pixel centers inside the actual projected footprint.
     pub(crate) fn sample_mode_polygon(
         self,
-        view: ArrayView2<f64>,
-        valid: Option<ArrayView2<bool>>,
+        band: &BandView<'_>,
         corners: [(f64, f64); 4],
         sample_center: (f64, f64),
         fill: f64,
@@ -475,6 +507,8 @@ impl Resampling {
             .iter()
             .map(|p| p.1)
             .fold(f64::NEG_INFINITY, f64::max);
+        let view = &band.data;
+        let valid = band.mask.as_ref();
         let (h, w) = view.dim();
         let c0 = (xmin - 1e-10).ceil().clamp(0.0, w as f64) as usize;
         let c1 = ((xmax + 1e-10).floor() + 1.0).clamp(0.0, w as f64) as usize;
@@ -482,13 +516,7 @@ impl Resampling {
         let r1 = ((ymax + 1e-10).floor() + 1.0).clamp(0.0, h as f64) as usize;
         if c0 >= c1 || r0 >= r1 || (xmax - xmin < 1.0 && ymax - ymin < 1.0) {
             // Nonlinear projections move the footprint midpoint away from the actual sample.
-            return Self::Nearest.sample_masked(
-                view,
-                valid,
-                sample_center.0,
-                sample_center.1,
-                fill,
-            );
+            return Self::Nearest.sample_masked(band, sample_center.0, sample_center.1, fill);
         }
         let rectangular = corners[0].1 == corners[1].1
             && corners[2].1 == corners[3].1
@@ -506,7 +534,7 @@ impl Resampling {
         );
         if centers == 0 {
             // Thin footprints may contain no center; retain nearest fallback.
-            Self::Nearest.sample_masked(view, valid, sample_center.0, sample_center.1, fill)
+            Self::Nearest.sample_masked(band, sample_center.0, sample_center.1, fill)
         } else {
             value
         }
@@ -650,6 +678,51 @@ mod tests {
     use ndarray::array;
 
     #[test]
+    fn band_view_rejects_short_and_wide_masks() {
+        let values = array![[1.0, 2.0], [3.0, 4.0]];
+        for shape in [(1, 2), (2, 3)] {
+            let mask = ndarray::Array2::from_elem(shape, true);
+            assert!(matches!(
+                BandView::try_new(values.view(), mask.view()),
+                Err(AgError::Warp(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn sampling_uses_logical_positions_in_a_strided_mask() {
+        let values = array![[100.0, 10.0], [20.0, 100.0]];
+        let mask = array![[false, true], [false, false]];
+        let band = BandView::try_new(values.view(), mask.t()).unwrap();
+        let diamond = [(-1.0, 0.5), (0.5, -1.0), (2.0, 0.5), (0.5, 2.0)];
+
+        assert_eq!(
+            Resampling::Nearest.sample_masked(&band, 0.0, 1.0, -1.0),
+            20.0
+        );
+        assert_eq!(
+            Resampling::Bilinear.sample_masked(&band, 0.5, 0.5, -1.0),
+            20.0
+        );
+        assert_eq!(
+            Resampling::Average.sample_average(&band, 0.5, 0.5, 1.0, 1.0, -1.0),
+            20.0
+        );
+        assert_eq!(
+            Resampling::Average.sample_average_polygon(&band, diamond, -1.0),
+            20.0
+        );
+        assert_eq!(
+            Resampling::Mode.sample_mode(&band, 0.5, 0.5, 1.0, 1.0, -1.0),
+            20.0
+        );
+        assert_eq!(
+            Resampling::Mode.sample_mode_polygon(&band, diamond, (0.5, 0.5), -1.0),
+            20.0
+        );
+    }
+
+    #[test]
     fn convolution_preserves_extreme_finite_values_and_cancellation() {
         for kernel in [
             Resampling::Cubic,
@@ -659,13 +732,17 @@ mod tests {
             for expected in [f64::MAX, -f64::MAX] {
                 let values = ndarray::Array2::from_elem((4, 4), expected);
                 let mask = ndarray::Array2::from_shape_fn((4, 4), |(r, c)| (r + c) % 2 == 0);
+                let bands = [
+                    BandView::unmasked(values.view()),
+                    BandView::try_new(values.view(), mask.view()).unwrap(),
+                ];
                 for (col, row) in [
                     (1.5, 1.5),
                     (1.0 + 1.0 / 137.0, 1.0 + 1.0 / 139.0),
                     (0.0, 0.0),
                 ] {
-                    for valid in [None, Some(mask.view())] {
-                        let value = kernel.sample_masked(values.view(), valid, col, row, f64::NAN);
+                    for band in &bands {
+                        let value = kernel.sample_masked(band, col, row, f64::NAN);
                         assert!(value.is_finite(), "{kernel:?}, {col},{row}");
                         assert_relative_eq!(value, expected, max_relative = 1e-14);
                     }
@@ -683,32 +760,25 @@ mod tests {
         let values = array![[10.0, 20.0, 30.0, 40.0]];
         let only_first = array![[true, false, false, false]];
         let none = array![[false, false, false, false]];
+        let first_only = BandView::try_new(values.view(), only_first.view()).unwrap();
+        let all_invalid = BandView::try_new(values.view(), none.view()).unwrap();
         for kernel in [Resampling::Cubic, Resampling::Lanczos] {
             for col in [0.5, 1.5] {
                 assert_relative_eq!(
-                    kernel.sample_masked(values.view(), Some(only_first.view()), col, 0.0, -1.0),
+                    kernel.sample_masked(&first_only, col, 0.0, -1.0),
                     10.0,
                     epsilon = 1e-12
                 );
             }
-            for mask in [&only_first, &none] {
-                assert_eq!(
-                    kernel.sample_masked(values.view(), Some(mask.view()), 1.0, 0.0, -1.0),
-                    -1.0
-                );
+            for band in [&first_only, &all_invalid] {
+                assert_eq!(kernel.sample_masked(band, 1.0, 0.0, -1.0), -1.0);
             }
             let overflow = array![[-f64::MAX, f64::MAX, f64::MAX, -f64::MAX]];
             assert_eq!(kernel.sample(overflow.view(), 1.5, 0.0, -1.0), -1.0);
         }
         // A small but nonzero B-spline weight is still valid support.
         assert_relative_eq!(
-            Resampling::CubicSpline.sample_masked(
-                values.view(),
-                Some(only_first.view()),
-                1.9999,
-                0.0,
-                -1.0
-            ),
+            Resampling::CubicSpline.sample_masked(&first_only, 1.9999, 0.0, -1.0),
             10.0,
             epsilon = 1e-12
         );
@@ -750,15 +820,16 @@ mod tests {
     #[test]
     fn average_weights_partial_source_pixel_coverage() {
         let a = array![[0.0, 10.0, 100.0]];
+        let band = BandView::unmasked(a.view());
         // Footprint [-0.25, 1.25] intersects pixel 0 by .75 and pixel 1 by .75;
         // pixel 2 has no overlap at all.
         assert_relative_eq!(
-            Resampling::Average.sample_average(a.view(), None, 0.5, 0.0, 0.75, 0.5, -1.0),
+            Resampling::Average.sample_average(&band, 0.5, 0.0, 0.75, 0.5, -1.0),
             5.0
         );
         // Footprint [0, 1.5] weights pixel 0 by .5 and pixel 1 by 1.
         assert_relative_eq!(
-            Resampling::Average.sample_average(a.view(), None, 0.75, 0.0, 0.75, 0.5, -1.0),
+            Resampling::Average.sample_average(&band, 0.75, 0.0, 0.75, 0.5, -1.0),
             20.0 / 3.0
         );
     }
@@ -766,10 +837,11 @@ mod tests {
     #[test]
     fn average_rotated_footprint_uses_polygon_overlap() {
         let a = array![[10.0, 10.0, 10.0], [10.0, 100.0, 10.0], [10.0, 10.0, 10.0]];
+        let band = BandView::unmasked(a.view());
         // Diamond area2: central cell area1, four axial cells area.25 each.
         let corners = [(1.0, 0.0), (2.0, 1.0), (1.0, 2.0), (0.0, 1.0)];
         assert_relative_eq!(
-            Resampling::Average.sample_average_polygon(a.view(), None, corners, -1.0),
+            Resampling::Average.sample_average_polygon(&band, corners, -1.0),
             55.0,
             epsilon = 1e-12
         );
@@ -778,8 +850,9 @@ mod tests {
     #[test]
     fn average_subpixel_uses_nearest() {
         let a = array![[0.0, 10.0]];
+        let band = BandView::unmasked(a.view());
         assert_eq!(
-            Resampling::Average.sample_average(a.view(), None, 0.25, 0.0, 0.1, 0.1, -1.0),
+            Resampling::Average.sample_average(&band, 0.25, 0.0, 0.1, 0.1, -1.0),
             0.0
         );
     }
@@ -812,7 +885,8 @@ mod tests {
     fn average_box_mean() {
         // 4x4 ramp 0..16; full-tile footprint => arithmetic mean = 7.5
         let a = ndarray::Array2::from_shape_fn((4, 4), |(r, c)| (r * 4 + c) as f64);
-        let v = Resampling::Average.sample_average(a.view(), None, 1.5, 1.5, 1.5, 1.5, -1.0);
+        let band = BandView::unmasked(a.view());
+        let v = Resampling::Average.sample_average(&band, 1.5, 1.5, 1.5, 1.5, -1.0);
         assert_relative_eq!(v, 7.5);
     }
 
@@ -827,17 +901,10 @@ mod tests {
             ),
             (array![[1e308, 1e308], [-1e308, -1e308]], 0.0),
         ] {
+            let band = BandView::unmasked(pixels.view());
             for value in [
-                Resampling::Average.sample_average(
-                    pixels.view(),
-                    None,
-                    0.5,
-                    0.5,
-                    1.0,
-                    1.0,
-                    f64::NAN,
-                ),
-                Resampling::Average.sample_average_polygon(pixels.view(), None, diamond, f64::NAN),
+                Resampling::Average.sample_average(&band, 0.5, 0.5, 1.0, 1.0, f64::NAN),
+                Resampling::Average.sample_average_polygon(&band, diamond, f64::NAN),
             ] {
                 assert!(value.is_finite());
                 assert_relative_eq!(value, expected, epsilon = 1e293);
@@ -849,9 +916,9 @@ mod tests {
     fn average_fractional_weights_keep_extreme_values_finite() {
         for expected in [f64::MAX, -f64::MAX] {
             let pixels = ndarray::Array2::from_elem((3, 3), expected);
+            let band = BandView::unmasked(pixels.view());
             let value = Resampling::Average.sample_average(
-                pixels.view(),
-                None,
+                &band,
                 1.0 / 137.0,
                 1.0 / 139.0,
                 0.5 + 1.0 / 211.0,
@@ -861,8 +928,9 @@ mod tests {
             assert_eq!(value, expected);
         }
         let pixels = ndarray::Array2::from_elem((3, 3), f64::INFINITY);
+        let band = BandView::unmasked(pixels.view());
         assert!(Resampling::Average
-            .sample_average(pixels.view(), None, 1.0, 1.0, 1.0, 1.0, f64::NAN,)
+            .sample_average(&band, 1.0, 1.0, 1.0, 1.0, f64::NAN)
             .is_infinite());
     }
 
@@ -871,34 +939,29 @@ mod tests {
         let a = ndarray::Array2::from_elem((4, 4), 10.0);
         let mut m = ndarray::Array2::from_elem((4, 4), true);
         m[[0, 0]] = false; // one invalid pixel, value still 10 elsewhere
-        let v =
-            Resampling::Average.sample_average(a.view(), Some(m.view()), 1.5, 1.5, 1.5, 1.5, -1.0);
+        let band = BandView::try_new(a.view(), m.view()).unwrap();
+        let v = Resampling::Average.sample_average(&band, 1.5, 1.5, 1.5, 1.5, -1.0);
         assert_relative_eq!(v, 10.0); // mean of valid pixels (all 10)
 
         let none_valid = ndarray::Array2::from_elem((4, 4), false);
-        let f = Resampling::Average.sample_average(
-            a.view(),
-            Some(none_valid.view()),
-            1.5,
-            1.5,
-            1.5,
-            1.5,
-            -7.0,
-        );
+        let band = BandView::try_new(a.view(), none_valid.view()).unwrap();
+        let f = Resampling::Average.sample_average(&band, 1.5, 1.5, 1.5, 1.5, -7.0);
         assert_eq!(f, -7.0); // all invalid => fill
     }
 
     #[test]
     fn average_nan_coords_return_fill() {
         let a = ndarray::Array2::from_elem((4, 4), 5.0);
-        let v = Resampling::Average.sample_average(a.view(), None, f64::NAN, 2.0, 2.0, 2.0, -9.0);
+        let band = BandView::unmasked(a.view());
+        let v = Resampling::Average.sample_average(&band, f64::NAN, 2.0, 2.0, 2.0, -9.0);
         assert_eq!(v, -9.0);
     }
 
     #[test]
     fn average_degenerates_to_nearest() {
         let a = array![[0.0, 10.0], [0.0, 10.0]];
-        let avg = Resampling::Average.sample_average(a.view(), None, 0.5, 0.0, 0.3, 0.3, 0.0);
+        let band = BandView::unmasked(a.view());
+        let avg = Resampling::Average.sample_average(&band, 0.5, 0.0, 0.3, 0.3, 0.0);
         assert_eq!(avg, 10.0); // sub-1px footprint chooses the nearest center
     }
 
@@ -910,8 +973,9 @@ mod tests {
     #[test]
     fn mode_high_cardinality_preserves_counts_ties_and_signed_zero() {
         let unique = ndarray::Array2::from_shape_fn((256, 256), |(r, c)| (r * 256 + c) as f64);
+        let band = BandView::unmasked(unique.view());
         assert_eq!(
-            Resampling::Mode.sample_mode(unique.view(), None, 127.5, 127.5, 127.5, 127.5, -1.),
+            Resampling::Mode.sample_mode(&band, 127.5, 127.5, 127.5, 127.5, -1.),
             0.
         );
         // Promote to sorted samples only after some repeated small-class values.
@@ -934,37 +998,27 @@ mod tests {
     fn mode_rotated_footprint_excludes_outer_corners_and_respects_mask() {
         let a = array![[9., 2., 9.], [3., 1., 4.], [9., 5., 9.]];
         let corners = [(1., 0.), (2., 1.), (1., 2.), (0., 1.)];
+        let unmasked = BandView::unmasked(a.view());
         assert_eq!(
-            Resampling::Mode.sample_mode_polygon(a.view(), None, corners, (1.0, 1.0), -1.),
+            Resampling::Mode.sample_mode_polygon(&unmasked, corners, (1.0, 1.0), -1.),
             1.
         );
         let mut mask = ndarray::Array2::from_elem((3, 3), true);
         mask[[1, 1]] = false;
+        let band = BandView::try_new(a.view(), mask.view()).unwrap();
         assert_eq!(
-            Resampling::Mode.sample_mode_polygon(
-                a.view(),
-                Some(mask.view()),
-                corners,
-                (1.0, 1.0),
-                -1.
-            ),
+            Resampling::Mode.sample_mode_polygon(&band, corners, (1.0, 1.0), -1.),
             2.
         );
         mask.fill(false);
+        let band = BandView::try_new(a.view(), mask.view()).unwrap();
         assert_eq!(
-            Resampling::Mode.sample_mode_polygon(
-                a.view(),
-                Some(mask.view()),
-                corners,
-                (1.0, 1.0),
-                -1.
-            ),
+            Resampling::Mode.sample_mode_polygon(&band, corners, (1.0, 1.0), -1.),
             -1.
         );
         assert_eq!(
             Resampling::Mode.sample_mode_polygon(
-                a.view(),
-                None,
+                &unmasked,
                 corners.map(|(x, y)| (x + 10., y)),
                 (11.0, 1.0),
                 -1.
@@ -974,8 +1028,7 @@ mod tests {
         for shift in [(-10., 0.), (0., -10.), (0., 10.)] {
             assert_eq!(
                 Resampling::Mode.sample_mode_polygon(
-                    a.view(),
-                    None,
+                    &unmasked,
                     corners.map(|(x, y)| (x + shift.0, y + shift.1)),
                     (1.0 + shift.0, 1.0 + shift.1),
                     -1.
@@ -985,14 +1038,13 @@ mod tests {
         }
         for (x, y) in [(-10., 1.), (1., -10.), (10., 1.), (1., 10.)] {
             assert_eq!(
-                Resampling::Mode.sample_mode(a.view(), None, x, y, 1., 1., -1.),
+                Resampling::Mode.sample_mode(&unmasked, x, y, 1., 1., -1.),
                 -1.
             );
         }
         assert_eq!(
             Resampling::Mode.sample_mode_polygon(
-                a.view(),
-                None,
+                &unmasked,
                 [(f64::NAN, 0.); 4],
                 (f64::NAN, 0.0),
                 -1.
@@ -1004,14 +1056,15 @@ mod tests {
     #[test]
     fn mode_sheared_footprint_and_thin_fallback() {
         let a = array![[9., 1., 9.], [2., 1., 9.], [2., 9., 9.]];
+        let band = BandView::unmasked(a.view());
         let corners = [(0.5, -0.5), (1.5, -0.5), (0.5, 2.5), (-0.5, 2.5)];
         assert_eq!(
-            Resampling::Mode.sample_mode_polygon(a.view(), None, corners, (1.0, 1.0), -1.),
+            Resampling::Mode.sample_mode_polygon(&band, corners, (1.0, 1.0), -1.),
             1.
         );
         let thin = [(0., 0.2), (2., 0.2), (2.1, 0.3), (0.1, 0.3)];
         assert_eq!(
-            Resampling::Mode.sample_mode_polygon(a.view(), None, thin, (1.05, 0.25), -1.),
+            Resampling::Mode.sample_mode_polygon(&band, thin, (1.05, 0.25), -1.),
             1.
         );
     }
@@ -1024,23 +1077,26 @@ mod tests {
             [1.0, 1.0, 1.0, 1.0],
             [1.0, 1.0, 1.0, 1.0]
         ];
+        let band = BandView::unmasked(a.view());
         // footprint over top-left 2x2 (values 5,5,5,1) → majority 5
-        let v = Resampling::Mode.sample_mode(a.view(), None, 0.5, 0.5, 1.0, 1.0, -1.0);
+        let v = Resampling::Mode.sample_mode(&band, 0.5, 0.5, 1.0, 1.0, -1.0);
         assert_eq!(v, 5.0);
     }
 
     #[test]
     fn mode_subpixel_uses_nearest_not_bilinear() {
         let a = ndarray::array![[0.0, 10.0], [0.0, 10.0]];
-        let m = Resampling::Mode.sample_mode(a.view(), None, 0.5, 0.0, 0.3, 0.3, -1.0);
-        let n = Resampling::Nearest.sample_masked(a.view(), None, 0.5, 0.0, -1.0);
+        let band = BandView::unmasked(a.view());
+        let m = Resampling::Mode.sample_mode(&band, 0.5, 0.0, 0.3, 0.3, -1.0);
+        let n = Resampling::Nearest.sample(a.view(), 0.5, 0.0, -1.0);
         assert_eq!(m, n);
     }
 
     #[test]
     fn mode_ties_pick_lowest_value() {
         let a = ndarray::array![[1.0, 2.0], [2.0, 1.0]];
-        let v = Resampling::Mode.sample_mode(a.view(), None, 0.5, 0.5, 1.0, 1.0, -1.0);
+        let band = BandView::unmasked(a.view());
+        let v = Resampling::Mode.sample_mode(&band, 0.5, 0.5, 1.0, 1.0, -1.0);
         assert_eq!(v, 1.0);
     }
 
@@ -1048,15 +1104,8 @@ mod tests {
     fn mode_all_invalid_returns_fill() {
         let a = ndarray::Array2::from_elem((2, 2), 5.0);
         let none_valid = ndarray::Array2::from_elem((2, 2), false);
-        let v = Resampling::Mode.sample_mode(
-            a.view(),
-            Some(none_valid.view()),
-            0.5,
-            0.5,
-            1.0,
-            1.0,
-            -7.0,
-        );
+        let band = BandView::try_new(a.view(), none_valid.view()).unwrap();
+        let v = Resampling::Mode.sample_mode(&band, 0.5, 0.5, 1.0, 1.0, -7.0);
         assert_eq!(v, -7.0);
     }
 
@@ -1065,13 +1114,14 @@ mod tests {
         // rx wide, ry thin (<0.5): the thin-axis center-membership bound would
         // reverse to an empty box; must fall back to Nearest, not return fill.
         let a = ndarray::array![[3.0, 3.0, 7.0], [3.0, 7.0, 7.0]];
-        let v = Resampling::Mode.sample_mode(a.view(), None, 1.0, 0.5, 1.0, 0.3, -1.0);
+        let band = BandView::unmasked(a.view());
+        let v = Resampling::Mode.sample_mode(&band, 1.0, 0.5, 1.0, 0.3, -1.0);
         assert_ne!(
             v, -1.0,
             "anisotropic footprint must not produce a fill hole"
         );
         // Nearest at (1.0, 0.5) rounds to a real cell value (3 or 7), never fill.
-        let n = Resampling::Nearest.sample_masked(a.view(), None, 1.0, 0.5, -1.0);
+        let n = Resampling::Nearest.sample(a.view(), 1.0, 0.5, -1.0);
         assert_eq!(v, n);
     }
 }

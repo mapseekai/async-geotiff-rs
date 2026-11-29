@@ -14,13 +14,12 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
-use async_geotiff::crs::Crs;
+use async_geotiff::error::AgResult;
 use async_geotiff::io::{BlockCache, CacheConfig, CogReader, ReaderConfig};
 #[cfg(feature = "stac")]
 use async_geotiff::mosaic::StacSource;
 use async_geotiff::mosaic::{HttpAccessPolicy, MosaicJsonSource, MosaicTiler};
 use async_geotiff::tiler::{Tiler, TilerConfig};
-use async_geotiff::warp::Projector;
 use axum::{response::Html, routing::get};
 
 #[path = "serve/server.rs"]
@@ -237,9 +236,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     datasets.sort();
     println!("Datasets discovered in ./data: {}", datasets.len());
 
-    // One decoded-block cache shared by the default reader, every per-dataset
-    // reader, and (indirectly) the mosaic — so the whole server runs under a
-    // single bounded decode-memory budget instead of one cache per COG.
+    // The default reader, per-dataset readers, and mosaic share one capacity
+    // for cached decoded blocks.
     let runtime = ServerRuntimeConfig::from_env()?;
     #[cfg(feature = "stac")]
     let stac_demo = StacDemoConfig::from_env()?;
@@ -295,8 +293,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Ok(path) = std::env::var("ASYNC_GEOTIFF_MOSAIC") {
         let json = std::fs::read_to_string(&path)?;
         let source = MosaicJsonSource::from_str(&json)?;
-        // Share the one process-wide block cache with the mosaic too, so the
-        // whole server (single datasets + mosaic) runs under a single budget.
+        // Mosaic assets use the same capacity for cached decoded blocks.
         let mosaic = MosaicTiler::builder(source)
             .block_cache(Arc::clone(&block_cache))
             .http_policy(demo_http_policy(&http_base))
@@ -415,31 +412,8 @@ fn maplibre_viewer_html(view: DefaultView, default_mosaic: bool) -> String {
         )
 }
 
-fn default_view(reader: &CogReader) -> Result<DefaultView, Box<dyn std::error::Error>> {
-    let (width, height) = reader.level_dimensions(0)?;
-    let transform = reader.transform();
-    let mut corners = [
-        transform.forward(0.0, 0.0),
-        transform.forward(width as f64, 0.0),
-        transform.forward(width as f64, height as f64),
-        transform.forward(0.0, height as f64),
-    ];
-
-    if reader.src_crs() != &Crs::epsg(4326) {
-        let projector = Projector::new(reader.src_crs(), &Crs::epsg(4326))?;
-        projector.convert(&mut corners)?;
-    }
-
-    let mut lon_min = f64::INFINITY;
-    let mut lon_max = f64::NEG_INFINITY;
-    let mut lat_min = f64::INFINITY;
-    let mut lat_max = f64::NEG_INFINITY;
-    for (lon, lat) in corners {
-        lon_min = lon_min.min(lon);
-        lon_max = lon_max.max(lon);
-        lat_min = lat_min.min(lat);
-        lat_max = lat_max.max(lat);
-    }
+fn default_view(reader: &CogReader) -> AgResult<DefaultView> {
+    let [lon_min, lat_min, lon_max, lat_max] = reader.wgs84_bounds()?;
     let lon_span = (lon_max - lon_min).abs();
     let lat_span = (lat_max - lat_min).abs();
     let zoom = (360.0 / lon_span.max(lat_span).max(1e-9))
@@ -568,6 +542,21 @@ mod tests {
             "https://stac.example.test",
         )]))
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn default_view_uses_mercator_footprint() {
+        let store = Arc::new(
+            object_store::local::LocalFileSystem::new_with_prefix("tests/fixtures").unwrap(),
+        );
+        let reader = CogReader::open_object_store(store, "projected.tif")
+            .await
+            .unwrap();
+
+        let view = default_view(&reader).unwrap();
+        assert!((10.0..10.1).contains(&view.center_lon));
+        assert!((19.9..20.1).contains(&view.center_lat));
+        assert!(view.zoom > 2.0);
     }
 
     #[test]

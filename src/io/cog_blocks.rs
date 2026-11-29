@@ -47,6 +47,11 @@ pub(super) fn transport_error(error: &async_tiff::error::AsyncTiffError, redact:
     }
 }
 
+fn block_decode_error(error: Arc<AgError>) -> AgError {
+    crate::io::snapshot::resource_error(error.as_ref())
+        .unwrap_or_else(|| AgError::Tiff(format!("block decode: {error}")))
+}
+
 /// Validate declared compressed ranges before async-tiff indexes their arrays
 /// or constructs unchecked offset+length ranges, and before any store fetch.
 pub(super) fn validate_compressed_ranges(
@@ -133,8 +138,8 @@ pub(super) fn block_work_bytes(
 /// already fetching are skipped via [`BlockCache::claim`] dedup. One coalesced
 /// `fetch_tiles` covers all claimed blocks; decodes run one at a time under the
 /// shared CPU limiter so speculation never floods the foreground decode budget.
-/// All errors are logged at debug and swallowed — a failed prefetch must never
-/// surface anywhere; dropped claim guards let foreground waiters retry fresh.
+/// Requests waiting on a claimed block share its decode result. A fetch error
+/// releases the claims so the waiters can retry.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn prefetch_blocks(
     ifd: &ImageFileDirectory,
@@ -202,7 +207,7 @@ pub(super) async fn prefetch_blocks(
         let cpu = cpu.clone();
         let work = work.clone();
         let metadata_guard = metadata_guard.clone();
-        let res: AgResult<Arc<DecodedBlock>> = cache
+        let result = cache
             .try_get_with(key, async move {
                 let permit = cpu.acquire().await?;
                 let arr = tokio::task::spawn_blocking(move || {
@@ -216,16 +221,10 @@ pub(super) async fn prefetch_blocks(
                 Ok(DecodedBlock::new(arr))
             })
             .await;
-        match res {
-            Ok(block) => guard.resolve(Ok(block)),
-            Err(e) => {
-                // Same error-forwarding semantics as the foreground path: a
-                // decode error is deterministic for this block, so publishing
-                // it to waiters matches what their own decode would produce.
-                tracing::debug!(error = %e, kind = ?kind, "block prefetch decode failed");
-                guard.resolve(Err(Arc::new(e)));
-            }
+        if let Err(error) = &result {
+            tracing::debug!(%error, ?kind, "block prefetch decode failed");
         }
+        guard.resolve(result);
     }
 }
 
@@ -353,7 +352,7 @@ impl CogReader {
                     let request = crate::request::RequestContext::current();
                     set.spawn(async move {
                         let owner_request = request.clone();
-                        let block_res: AgResult<Arc<DecodedBlock>> = cache
+                        let block_res = cache
                             .try_get_with(key, async move {
                                 #[cfg(feature = "perf-tracing")]
                                 let decode_started = Instant::now();
@@ -397,14 +396,8 @@ impl CogReader {
                         if let Some(owner) = &owner_request {
                             owner.check()?;
                         }
-                        // Publish to concurrent waiters (Arc-wrap the error since
-                        // AgError isn't Clone), then return to this caller.
-                        let forward: BlockResult = match &block_res {
-                            Ok(b) => Ok(Arc::clone(b)),
-                            Err(e) => Err(Arc::new(AgError::Tiff(format!("block fetch: {e}")))),
-                        };
-                        guard.resolve(forward);
-                        block_res.map(|b| (mi, b))
+                        guard.resolve(block_res.clone());
+                        block_res.map(|b| (mi, b)).map_err(block_decode_error)
                     });
                 }
                 #[cfg(feature = "perf-tracing")]
@@ -437,7 +430,7 @@ impl CogReader {
                         // Owner aborted (disconnect/cancellation): re-claim next pass.
                         next_retry.push((mi, coord));
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => return Err(block_decode_error(e)),
                 }
             }
             crate::perf_trace! {
@@ -477,12 +470,8 @@ impl CogReader {
             .collect()
     }
 
-    /// Spawn (at most [`MAX_PREFETCH_TASKS`] concurrently) a detached task that
-    /// fetches + decodes the block ring around the window just read. Best-effort
-    /// by design: it never blocks or fails the foreground request, dedups with
-    /// in-flight foreground fetches via [`BlockCache::claim`], decodes one block
-    /// at a time (gentle on the shared CPU budget), and skips entirely when the
-    /// task budget is exhausted.
+    /// Spawn a detached fetch for the block ring around the window just read.
+    /// Skip scheduling when no read permit or prefetch task slot is available.
     pub(super) fn maybe_spawn_prefetch(
         &self,
         level: usize,

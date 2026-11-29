@@ -2,10 +2,9 @@
 //! read of the TIFF footer + IFD parse; the same COG is reused by many
 //! adjacent tiles, so cache the opened reader keyed by its address.
 //!
-//! All readers in the pool share **one** [`BlockCache`] so decoded tile
-//! blocks from the same asset are reused across reader instances, and the
-//! total memory budget is bounded by a single `CacheConfig` rather than
-//! multiplied by the number of open assets.
+//! Readers in the pool share one [`BlockCache`] capacity for resident decoded
+//! blocks. Readers that reopen the same asset can reuse its cached blocks.
+//! Active work uses a separate [`crate::resource::WorkBudget`].
 
 use std::sync::Arc;
 

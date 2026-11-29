@@ -29,7 +29,7 @@ visual smoke test. You can also request the world tile directly:
 
 ```bash
 curl --fail --output tile.png \
-  'http://127.0.0.1:8080/tiles/WebMercatorQuad/0/0/0.png'
+  'http://127.0.0.1:8080/tiles/WebMercatorQuad/0/0/0.png?version=3.0&type=gray&bidx=1'
 ```
 
 Success produces a PNG file that you can open in any image viewer. A valid tile
