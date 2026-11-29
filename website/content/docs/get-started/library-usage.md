@@ -28,7 +28,7 @@ For local development, replace the version with
 ```rust
 use std::sync::Arc;
 
-use async_geotiff::io::cog::CogReader;
+use async_geotiff::io::CogReader;
 use async_geotiff::style::TileStyle;
 use async_geotiff::tiler::Tiler;
 use async_geotiff::tms::{TileCoord, TileMatrixSet};
@@ -98,9 +98,7 @@ distinct source ID:
 ```rust
 use std::sync::Arc;
 
-use async_geotiff::io::block_cache::BlockCache;
-use async_geotiff::io::cache::CacheConfig;
-use async_geotiff::io::cog::CogReader;
+use async_geotiff::io::{BlockCache, CacheConfig, CogReader};
 
 let cache = Arc::new(BlockCache::new(CacheConfig::default()));
 

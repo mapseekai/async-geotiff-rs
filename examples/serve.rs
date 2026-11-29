@@ -20,6 +20,7 @@ use async_geotiff::io::{BlockCache, CacheConfig, CogReader, ReaderConfig};
 use async_geotiff::mosaic::StacSource;
 use async_geotiff::mosaic::{HttpAccessPolicy, MosaicJsonSource, MosaicTiler};
 use async_geotiff::tiler::{Tiler, TilerConfig};
+use axum::http::header;
 use axum::{response::Html, routing::get};
 
 #[path = "serve/server.rs"]
@@ -292,7 +293,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut mosaic_loaded = false;
     if let Ok(path) = std::env::var("ASYNC_GEOTIFF_MOSAIC") {
         let json = std::fs::read_to_string(&path)?;
-        let source = MosaicJsonSource::from_str(&json)?;
+        let source: MosaicJsonSource = json.parse()?;
         // Mosaic assets use the same capacity for cached decoded blocks.
         let mosaic = MosaicTiler::builder(source)
             .block_cache(Arc::clone(&block_cache))
@@ -347,6 +348,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route(
             "/leaflet",
             get(|| async { Html(include_str!("leaflet.html")) }),
+        )
+        .route(
+            "/raster-style-params.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("raster-style-params.js"),
+                )
+            }),
         );
     // Compile the SDK's lazy schema and Q3 bindings before accepting requests.
     let style_query = "version=3.0&type=gray&bidx=1";

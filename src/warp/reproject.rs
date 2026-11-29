@@ -66,7 +66,7 @@ pub fn warp(
     warp_impl(src, None, dst_crs, dst_bbox, dst_w, dst_h, resampling)
 }
 
-/// Selected bands share geometry, but retain independent interpolation validity.
+/// Warp a nonempty list of validated source band indices with independent interpolation validity.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn warp_selected(
     src: &ImageData,
@@ -77,9 +77,6 @@ pub(crate) fn warp_selected(
     dst_h: usize,
     resampling: Resampling,
 ) -> AgResult<ImageData> {
-    if selected.is_empty() || selected.iter().any(|&b| b >= src.pixels.bands()) {
-        return Err(AgError::Warp("invalid selected bands".into()));
-    }
     warp_impl(
         src,
         Some(selected),
@@ -150,11 +147,17 @@ fn warp_impl(
         && row_axis.1 < origin.1
         && col_axis.1 == origin.1
         && row_axis.0 == origin.0;
-    let can_resize = selected.is_none()
-        && matches!(src.pixels, PixelData::U8(_) | PixelData::U16(_))
-        && matches!(resampling, Resampling::Nearest)
-        && src.nodata.is_none();
-    if &src.crs == dst_crs && north_up && can_resize {
+    let nearest = if selected.is_none() && resampling == Resampling::Nearest && src.nodata.is_none()
+    {
+        match &src.pixels {
+            PixelData::U8(pixels) => Some(NearestPixels::U8(pixels)),
+            PixelData::U16(pixels) => Some(NearestPixels::U16(pixels)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some(pixels) = nearest.filter(|_| &src.crs == dst_crs && north_up) {
         let (lx, ty) = src_inv.forward(dst_bbox.xmin, dst_bbox.ymax);
         let (rx, by) = src_inv.forward(dst_bbox.xmax, dst_bbox.ymin);
         let (x0, x1) = (lx.min(rx), lx.max(rx));
@@ -165,14 +168,14 @@ fn warp_impl(
             && y0 >= -WARP_EDGE_EPS
             && x1 <= sw + WARP_EDGE_EPS
             && y1 <= sh + WARP_EDGE_EPS;
-        if fully_in_bounds && !matches!(resampling, Resampling::Mode) {
+        if fully_in_bounds {
             return warp_affine(
                 src,
+                pixels,
                 dst_crs,
                 dst_bbox,
                 dst_w,
                 dst_h,
-                resampling,
                 src_inv,
                 dst_transform,
             );
@@ -192,14 +195,14 @@ fn warp_impl(
     // CropBox derived from the grid corners. We accept the path when the
     // max residual at the interior grid samples is below 0.5 src pixels —
     // i.e. sub-pixel error, invisible after resampling.
-    if can_resize && (&src.crs != dst_crs || north_up) && !matches!(resampling, Resampling::Mode) {
+    if let Some(pixels) = nearest.filter(|_| &src.crs != dst_crs || north_up) {
         if let Some(out) = try_subtile_affine(
             src,
+            pixels,
             dst_crs,
             dst_bbox,
             dst_w,
             dst_h,
-            resampling,
             dst_transform,
             &grid_src_pix,
             WARP_GRID_SIZE,
@@ -528,11 +531,11 @@ fn sample_nearest_native<T: Copy + Default + Into<f64> + Send + Sync>(
 #[allow(clippy::too_many_arguments)]
 fn try_subtile_affine(
     src: &ImageData,
+    nearest: NearestPixels<'_>,
     dst_crs: &Crs,
     dst_bbox: Bbox,
     dst_w: usize,
     dst_h: usize,
-    resampling: Resampling,
     dst_transform: GeoTransform,
     grid_src_pix: &[(f64, f64)],
     n: usize,
@@ -620,13 +623,7 @@ fn try_subtile_affine(
     let crop_w = (crop_right - crop_left).max(1e-9);
     let crop_h = (crop_bot - crop_top).max(1e-9);
 
-    let pixels = resize_nearest_pixels(
-        src,
-        dst_w,
-        dst_h,
-        (crop_left, crop_top, crop_w, crop_h),
-        resampling,
-    )?;
+    let pixels = nearest.resize(dst_w, dst_h, (crop_left, crop_top, crop_w, crop_h))?;
 
     tracing::debug!(
         max_err_px = max_err2.sqrt(),
@@ -651,20 +648,15 @@ fn try_subtile_affine(
     }))
 }
 
-/// Same-CRS warp: pure crop+resize via `fast_image_resize` (SIMD: SSE4/AVX2/NEON).
-///
-/// Dispatches on the source `PixelData` variant so each band is fed to
-/// `fast_image_resize` in its native dtype — U8/U16 use the integer SIMD
-/// kernels directly, F32 uses the float kernel. Other dtypes and all
-/// interpolating kernels use the shared F64 scalar sampler.
+/// Nearest-neighbor crop and resize for an in-bounds, north-up, same-CRS grid.
 #[allow(clippy::too_many_arguments)]
 fn warp_affine(
     src: &ImageData,
+    nearest: NearestPixels<'_>,
     dst_crs: &Crs,
     dst_bbox: Bbox,
     dst_w: usize,
     dst_h: usize,
-    resampling: Resampling,
     src_inv: GeoTransform,
     dst_transform: GeoTransform,
 ) -> AgResult<ImageData> {
@@ -675,7 +667,6 @@ fn warp_affine(
     let crop_w = (right_a - left_a).abs();
     let crop_h = (bot_a - top_a).abs();
 
-    let bands = src.pixels.bands();
     let src_h = src.pixels.height();
     let src_w = src.pixels.width();
     if src_w == 0 || src_h == 0 || crop_w <= 0.0 || crop_h <= 0.0 {
@@ -687,12 +678,10 @@ fn warp_affine(
     let crop_w_clamped = (crop_right - crop_left).max(1e-9);
     let crop_h_clamped = (crop_bot - crop_top).max(1e-9);
 
-    let pixels = resize_nearest_pixels(
-        src,
+    let pixels = nearest.resize(
         dst_w,
         dst_h,
         (crop_left, crop_top, crop_w_clamped, crop_h_clamped),
-        resampling,
     )?;
 
     let mask = resample_mask_nearest(
@@ -702,7 +691,6 @@ fn warp_affine(
         dst_h,
     )?;
 
-    let _ = bands;
     Ok(ImageData {
         pixels,
         mask,
@@ -713,48 +701,31 @@ fn warp_affine(
     })
 }
 
-/// One native-dtype executor for both verified crop geometries. Interpolating
-/// kernels deliberately use the common scalar implementation for identical
-/// mask, precision and kernel semantics at interior and boundary pixels.
-fn resize_nearest_pixels(
-    src: &ImageData,
-    width: usize,
-    height: usize,
-    crop: (f64, f64, f64, f64),
-    resampling: Resampling,
-) -> AgResult<PixelData> {
-    use fast_image_resize as fr;
-    if resampling != Resampling::Nearest {
-        return Err(AgError::Warp("native resize supports nearest only".into()));
-    }
-    let options = fr::ResizeOptions::new()
-        .resize_alg(fr::ResizeAlg::Nearest)
-        .crop(crop.0, crop.1, crop.2, crop.3);
-    match &src.pixels {
-        PixelData::U8(a) => Ok(PixelData::U8(resize_bands(
-            a,
-            fr::PixelType::U8,
-            width,
-            height,
-            &options,
-        )?)),
-        PixelData::U16(a) => Ok(PixelData::U16(resize_bands(
-            a,
-            fr::PixelType::U16,
-            width,
-            height,
-            &options,
-        )?)),
-        PixelData::F32(a) => Ok(PixelData::F32(resize_bands(
-            a,
-            fr::PixelType::F32,
-            width,
-            height,
-            &options,
-        )?)),
-        _ => Err(AgError::Warp(
-            "dtype requires precision-preserving scalar warp".into(),
-        )),
+#[derive(Clone, Copy)]
+enum NearestPixels<'a> {
+    U8(&'a Array3<u8>),
+    U16(&'a Array3<u16>),
+}
+
+impl NearestPixels<'_> {
+    fn resize(
+        self,
+        width: usize,
+        height: usize,
+        crop: (f64, f64, f64, f64),
+    ) -> AgResult<PixelData> {
+        use fast_image_resize as fr;
+
+        let options = fr::ResizeOptions::new()
+            .resize_alg(fr::ResizeAlg::Nearest)
+            .crop(crop.0, crop.1, crop.2, crop.3);
+        match self {
+            Self::U8(pixels) => {
+                resize_bands(pixels, fr::PixelType::U8, width, height, &options).map(PixelData::U8)
+            }
+            Self::U16(pixels) => resize_bands(pixels, fr::PixelType::U16, width, height, &options)
+                .map(PixelData::U16),
+        }
     }
 }
 
@@ -1407,10 +1378,39 @@ mod tests {
     }
 
     #[test]
-    fn same_crs_fast_path_clones() {
-        let src = dummy_src(Crs::epsg(3857));
-        let out = warp(&src, &Crs::epsg(3857), src.bbox, 4, 4, Resampling::Nearest).unwrap();
-        assert_eq!(out.crs, src.crs);
+    fn nearest_fast_paths_preserve_integer_bands_and_mask() {
+        let mut src = dummy_src(Crs::epsg(4326));
+        let mut corners = [
+            (src.bbox.xmin, src.bbox.ymin),
+            (src.bbox.xmax, src.bbox.ymax),
+        ];
+        crate::warp::mercator::lonlat_to_mercator(&mut corners);
+        let [(west, south), (east, north)] = corners;
+        let mercator = Bbox::new(west, south, east, north);
+        for pixels in [
+            PixelData::U8(Array3::from_shape_fn((2, 4, 4), |(b, r, c)| {
+                (b * 16 + r * 4 + c) as u8
+            })),
+            PixelData::U16(Array3::from_shape_fn((2, 4, 4), |(b, r, c)| {
+                (b * 1024 + r * 4 + c) as u16
+            })),
+        ] {
+            src.pixels = pixels;
+            for mask in [None, Some(Array2::from_shape_fn((4, 4), |(r, c)| r != c))] {
+                src.mask = mask;
+                for (crs, bbox) in [(src.crs.clone(), src.bbox), (Crs::epsg(3857), mercator)] {
+                    let out = warp(&src, &crs, bbox, 4, 4, Resampling::Nearest).unwrap();
+                    assert_eq!(out.crs, crs);
+                    assert_eq!(
+                        std::mem::discriminant(&out.pixels),
+                        std::mem::discriminant(&src.pixels)
+                    );
+                    assert_eq!(out.pixels.to_f64(), src.pixels.to_f64());
+                    // The scalar fallback always builds a mask.
+                    assert_eq!(out.mask, src.mask);
+                }
+            }
+        }
     }
 
     /// Average over a cross-CRS tile that extends outside the source.

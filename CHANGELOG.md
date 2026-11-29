@@ -10,6 +10,20 @@ called out explicitly under a **⚠️ BREAKING** marker.
 
 ## [Unreleased]
 
+### ⚠️ BREAKING
+
+- Import `CogReader`, `CogReaderBuilder` and `ReaderConfig` from
+  `async_geotiff::io`. Import `render` and `CompiledTileStyle` from
+  `async_geotiff::render`. The `io::cog` and `render::pipeline` modules are private.
+- Parse MosaicJSON source text with `json.parse::<MosaicJsonSource>()` or
+  the standard `FromStr` trait. The inherent `MosaicJsonSource::from_str`
+  method has been removed.
+
+### Fixed
+
+- Return `AgError::Encode` with the underlying encoder error when writing
+  PNG, WebP or JPEG tiles fails.
+
 ## [0.13.0] - 2026-10-24
 
 ### ⚠️ BREAKING

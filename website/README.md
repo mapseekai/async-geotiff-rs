@@ -19,6 +19,10 @@ Open <http://localhost:1313/>. The Chinese site is available under `/zh/`.
 
 ## Production check
 
+To reproduce the CI build, use Hugo Extended 0.165.0. Check the installed
+version with `hugo version` before you build. See the
+[documentation build workflow](../.github/workflows/docs.yml).
+
 ```bash
 cd website
 GOWORK=off HUGO_MODULE_WORKSPACE=off \

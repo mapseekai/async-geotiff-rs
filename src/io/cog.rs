@@ -8,6 +8,7 @@ use blocks::{block_work_bytes, transport_error};
 use blocks::{prefetch_blocks, ring_coords};
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -19,12 +20,10 @@ use crate::blocking::{default_blocking_permits, CpuLimiter};
 use crate::bounds::{Bbox, GeoTransform};
 use crate::crs::Crs;
 use crate::error::{AgError, AgResult};
-use crate::io::block_cache::{
-    BlockCache, BlockKey, BlockKind, Claim, DecodedBlock, InflightGuard, PendingBlock,
-};
+use crate::io::block_cache::{BlockCache, BlockKind};
 use crate::io::cache::CacheConfig;
 use crate::io::scale_offset::ScaleOffset;
-use crate::io::window::{tile_range_for_window, validate_window_shape, IfdInfo, ValidatedIfdInfo};
+use crate::io::window::{tile_range_for_window, validate_window_shape, IfdInfo};
 #[cfg(feature = "perf-tracing")]
 use crate::perf::duration_ms;
 use crate::pixel::{ImageData, PixelData};
@@ -183,6 +182,7 @@ impl ReaderConfig {
 /// data levels are overviews. Independent mask IFDs do not count as data levels.
 /// Metadata reservations remain charged for this reader's lifetime, and decoded
 /// blocks may outlive it in a shared cache.
+/// Its `Debug` representation omits the source identity, location, and transport.
 pub struct CogReader {
     metadata_reservations: Arc<Vec<crate::resource::WorkReservation>>,
     prefetch_tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
@@ -221,6 +221,15 @@ pub struct CogReader {
     prefetch_ring: u8,
     /// Number of live background prefetch tasks; bounds prefetch fan-out.
     prefetch_inflight: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl fmt::Debug for CogReader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CogReader")
+            .field("level_count", &self.level_count())
+            .field("prefetch_ring", &self.prefetch_ring)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Builds a [`CogReader`]. Setters mirror [`ReaderConfig`] fields (plus HTTP
@@ -698,7 +707,7 @@ impl CogReader {
     /// Return `(width, height)` in pixels for data `level` (zero is full resolution).
     ///
     /// # Errors
-    /// Returns [`AgError::Tiff`] when `level` is outside [`Self::level_count`].
+    /// Returns [`AgError::MissingGeo`] when `level` is outside [`Self::level_count`].
     pub fn level_dimensions(&self, level: usize) -> AgResult<(u32, u32)> {
         let ifd = self.data_ifd(level)?;
         Ok((ifd.image_width(), ifd.image_height()))
@@ -719,13 +728,30 @@ impl CogReader {
     /// full-resolution transform by the ratio of image dimensions on each axis.
     ///
     /// # Errors
-    /// Returns [`AgError::Tiff`] when `level` is outside [`Self::level_count`].
+    /// Returns [`AgError::MissingGeo`] when `level` is outside [`Self::level_count`].
     pub fn level_transform(&self, level: usize) -> AgResult<GeoTransform> {
-        let (full_w, full_h) = self.level_dimensions(0)?;
-        let (level_w, level_h) = self.level_dimensions(level)?;
-        let scale_x = full_w as f64 / level_w as f64;
-        let scale_y = full_h as f64 / level_h as f64;
-        Ok(self.transform.scaled(scale_x, scale_y))
+        self.level_ifd_and_transform(level)
+            .map(|(_, transform)| transform)
+    }
+
+    pub(crate) fn level_geometry(
+        &self,
+        level: usize,
+    ) -> AgResult<(&ImageFileDirectory, GeoTransform, f64)> {
+        let (ifd, transform) = self.level_ifd_and_transform(level)?;
+        // Opening computes a GSD for every data IFD, including non-finite values.
+        Ok((ifd, transform, self.level_gsds[level]))
+    }
+
+    fn level_ifd_and_transform(
+        &self,
+        level: usize,
+    ) -> AgResult<(&ImageFileDirectory, GeoTransform)> {
+        let ifd = self.data_ifd(level)?;
+        let full = if level == 0 { ifd } else { self.data_ifd(0)? };
+        let scale_x = f64::from(full.image_width()) / f64::from(ifd.image_width());
+        let scale_y = f64::from(full.image_height()) / f64::from(ifd.image_height());
+        Ok((ifd, self.transform.scaled(scale_x, scale_y)))
     }
 
     fn compute_level_gsd(&self, level: usize) -> AgResult<f64> {
@@ -739,7 +765,7 @@ impl CogReader {
     /// This includes rotation or shear and is not necessarily a distance in metres.
     ///
     /// # Errors
-    /// Returns [`AgError::Tiff`] when `level` is outside [`Self::level_count`].
+    /// Returns [`AgError::MissingGeo`] when `level` is outside [`Self::level_count`].
     pub fn level_gsd(&self, level: usize) -> AgResult<f64> {
         match self
             .level_gsds
@@ -2093,6 +2119,26 @@ mod tests {
             );
         }
         #[tokio::test]
+        async fn prefetch_rejects_a_batch_over_the_compressed_byte_limit() {
+            let cfg = ReaderConfig {
+                max_window_bytes: 5000,
+                prefetch_ring: 1,
+                ..ReaderConfig::default()
+            };
+            let cache = cfg.block_cache.clone();
+            let reader = configured(cfg).await.unwrap();
+            reader.read_window(0, 0, 0, 16, 16).await.unwrap();
+            let mut tasks = std::mem::take(&mut *reader.prefetch_tasks.lock().unwrap());
+            tasks
+                .join_next()
+                .await
+                .expect("the foreground read schedules a prefetch")
+                .expect("the prefetch task finishes");
+            // A single RGB block fits. Its three neighbors exceed the batch limit.
+            assert_eq!(cache.stats().fetched, 1);
+        }
+
+        #[tokio::test]
         async fn audit_shared_read_limiter_applies_backpressure() {
             let limiter = Arc::new(tokio::sync::Semaphore::new(0));
             let cfg = ReaderConfig {
@@ -2195,8 +2241,7 @@ mod tests {
                 CogReader::builder()
                     .open_http(&url)
                     .await
-                    .err()
-                    .expect("HTTP open should now fail")
+                    .expect_err("HTTP open should now fail")
                     .to_string(),
             );
             for reader in readers {

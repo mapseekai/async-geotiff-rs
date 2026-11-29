@@ -9,9 +9,35 @@ use super::{
     TileFormat,
 };
 use crate::error::{AgError, AgResult};
+use crate::io::CogReader;
 use crate::pixel::{ImageData, PixelData};
 use crate::render::{encode::encode, expression};
 use crate::warp::resampler::Resampling;
+
+pub(crate) fn check_source_alpha(reader: &CogReader) -> AgResult<()> {
+    use async_tiff::tags::ExtraSamples;
+
+    for level in 0..reader.level_count() {
+        if reader
+            .data_ifd(level)?
+            .extra_samples()
+            .is_some_and(|extras| {
+                extras.iter().any(|sample| {
+                    matches!(
+                        sample,
+                        ExtraSamples::AssociatedAlpha | ExtraSamples::UnassociatedAlpha
+                    )
+                })
+            })
+        {
+            return Err(AgError::query(
+                "source_alpha",
+                "Raster Style requires preserved fractional Alpha; this reader currently exposes a boolean mask",
+            ));
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct RasterPlan {
@@ -738,7 +764,8 @@ mod tests {
 
     #[test]
     fn public_render_checks_shapes_and_preserves_strided_masks() {
-        use crate::{render::pipeline, style::compile};
+        use crate::render;
+        use crate::style::compile;
         for query in [
             "version=3.0&type=gray&bidx=1",
             "version=3.0&type=rgb&bidx=1&bidx=2&bidx=3",
@@ -755,23 +782,23 @@ mod tests {
             for shape in [(1, 1), (3, 2), (2, 3)] {
                 image.mask = Some(Array2::from_elem(shape, true));
                 assert!(matches!(
-                    pipeline::render(&image, &compiled),
+                    render::render(&image, &compiled),
                     Err(AgError::Query { .. })
                 ));
             }
             let mask = ndarray::array![[true, false], [true, true]].reversed_axes();
             image.mask = Some(mask.as_standard_layout().into_owned());
-            let expected = pipeline::render(&image, &compiled).unwrap();
+            let expected = render::render(&image, &compiled).unwrap();
             image.mask = Some(mask);
-            assert_eq!(pipeline::render(&image, &compiled).unwrap(), expected);
+            assert_eq!(render::render(&image, &compiled).unwrap(), expected);
             if query.contains("type=rgb") {
                 image.pixels = PixelData::U8(Array3::zeros((1, 2, 2)));
-                assert!(pipeline::render(&image, &compiled).is_err());
+                assert!(render::render(&image, &compiled).is_err());
             }
             for shape in [(0, 2, 2), (3, 0, 2), (3, 2, 0)] {
                 image.mask = None;
                 image.pixels = PixelData::U8(Array3::zeros(shape));
-                assert!(pipeline::render(&image, &compiled).is_err());
+                assert!(render::render(&image, &compiled).is_err());
             }
         }
     }
@@ -1332,7 +1359,7 @@ mod tests {
                     );
                 }
             }
-            let image = reducer.unwrap().finish().unwrap();
+            let image = reducer.unwrap().finish();
             let bytes = raster.render_mosaic(&image, TileFormat::Png).unwrap();
             image::load_from_memory(&bytes)
                 .unwrap()

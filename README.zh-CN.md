@@ -206,7 +206,10 @@ CPU 密集型解码、拼接、重投影和渲染通过受信号量限制的 `sp
 
 - **缓存容量是最重要的调节项。** 512 MB 通常足够大型 RGB COG 的浏览视口；多数据集服务或大范围平移缩放可以使用 1024 MB。
 - **使用自己的影像比较 ZSTD 与 DEFLATE。** 压缩方式、块大小和存储延迟都会影响成本，应先测量有代表性的请求，再选择 COG 创建参数。
-- **`MAX_TILE_TASKS` 保持默认值**（`available_parallelism()`）。只有 profiling 证明默认值造成 CPU 争用时才覆盖它。
+- **示例服务器的 `ASYNC_GEOTIFF_MAX_TILE_TASKS` 保持默认值**（可用 CPU 并行度，无法获取时取 4）。
+  降低实际并发上限可能增加高负载下的排队时间。具名数据集共用一个 CPU 限流器，
+  上限取 `ASYNC_GEOTIFF_MAX_DECODE_TASKS` 和 `ASYNC_GEOTIFF_MAX_TILE_TASKS` 两者中的较大值。
+  在库代码中，通过 `TilerConfig::max_blocking_tasks` 配置瓦片生成并发。
 - **并发 single-flight。** 多个请求同时访问同一个未缓存块时，只有第一个请求负责获取和解码，其余请求等待结果；如果所有者因客户端断开而取消，等待者会重新发起 claim，而不是收到 500。
 
 ## 可观测性

@@ -1,7 +1,43 @@
 //! Public integration tests for src/io/cog.rs.
-use async_geotiff::io::CogReader;
-use object_store::local::LocalFileSystem;
 use std::sync::Arc;
+
+use async_geotiff::io::CogReader;
+use bytes::Bytes;
+use object_store::local::LocalFileSystem;
+use object_store::memory::InMemory;
+use object_store::path::Path;
+use object_store::ObjectStoreExt;
+
+#[tokio::test]
+async fn debug_omits_source_identity_and_object_location() {
+    let key = "private-object/scene.tif";
+    let source_id =
+        "https://reader-user:reader-password@example.test/scene.tif?signature=reader-token";
+    let store = Arc::new(InMemory::new());
+    let bytes = Bytes::from_static(include_bytes!("../fixtures/rgb_nodata.tif"));
+    store.put(&Path::from(key), bytes.into()).await.unwrap();
+    let reader = CogReader::builder()
+        .source_id(source_id)
+        .open_object_store(store, key)
+        .await
+        .unwrap();
+
+    for debug in [format!("{reader:?}"), format!("{reader:#?}")] {
+        assert!(debug.contains("CogReader") && debug.contains("level_count"));
+        for secret in [
+            "private-object",
+            "reader-user",
+            "reader-password",
+            "example.test",
+            "reader-token",
+        ] {
+            assert!(
+                !debug.contains(secret),
+                "reader debug exposed source details"
+            );
+        }
+    }
+}
 
 #[tokio::test]
 async fn internal_masks_use_their_own_block_grid() {

@@ -26,7 +26,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```rust
 use std::sync::Arc;
 
-use async_geotiff::io::cog::CogReader;
+use async_geotiff::io::CogReader;
 use async_geotiff::style::TileStyle;
 use async_geotiff::tiler::Tiler;
 use async_geotiff::tms::{TileCoord, TileMatrixSet};
@@ -89,9 +89,7 @@ Raster Style 统计不使用这些嵌入式直方图。
 ```rust
 use std::sync::Arc;
 
-use async_geotiff::io::block_cache::BlockCache;
-use async_geotiff::io::cache::CacheConfig;
-use async_geotiff::io::cog::CogReader;
+use async_geotiff::io::{BlockCache, CacheConfig, CogReader};
 
 let cache = Arc::new(BlockCache::new(CacheConfig::default()));
 

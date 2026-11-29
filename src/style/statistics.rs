@@ -1,6 +1,6 @@
 //! Shared statistics on a fixed 1024² EPSG:4326 footprint grid, never tile-local.
 use super::{
-    raster::{RasterPlan, StatisticsResult},
+    raster::{self, RasterPlan, StatisticsResult},
     stretch::Stretch,
     TileStyle,
 };
@@ -145,7 +145,7 @@ async fn compute(
             f64::NEG_INFINITY,
         );
         for reader in sources {
-            crate::tiler::Tiler::new(reader.clone()).check_raster_source()?;
+            raster::check_source_alpha(&reader)?;
             let b = reader.wgs84_bounds()?;
             bbox.xmin = bbox.xmin.min(b[0]);
             bbox.ymin = bbox.ymin.min(b[1]);
@@ -277,7 +277,7 @@ async fn compute(
         context.check()?;
         #[cfg(feature = "mosaic")]
         let single = if let Some(reducer) = reducer {
-            Some(reducer.finish()?)
+            Some(reducer.finish())
         } else {
             single
         };

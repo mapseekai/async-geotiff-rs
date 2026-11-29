@@ -80,7 +80,7 @@ pub enum AgError {
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
 
-    /// TIFF metadata, pixel decoding, image encoding or a source operation failed.
+    /// TIFF metadata, pixel decoding or a source operation failed.
     #[error("async-tiff: {0}")]
     Tiff(String),
 

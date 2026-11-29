@@ -128,6 +128,10 @@ path = "tests/mosaic/mosaicjson.rs"
 required-features = ["mosaic"]
 
 [[test]]
+name = "render_encode"
+path = "tests/render/encode.rs"
+
+[[test]]
 name = "render_pipeline"
 path = "tests/render/pipeline.rs"
 

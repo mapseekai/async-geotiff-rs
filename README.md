@@ -239,9 +239,11 @@ are retained in Git history rather than shipped with the source release.
 - **Compare ZSTD and DEFLATE with your imagery.** Compression, tile size and
   storage latency affect decode cost; measure representative requests before
   choosing a COG creation profile.
-- **`MAX_TILE_TASKS` should stay at its default (`available_parallelism()`).** Pinning
-  it lower inflates warp/encode P95 at high concurrency via scheduling queuing.
-  Only override after profiling confirms CPU contention at the default level.
+- **Keep `ASYNC_GEOTIFF_MAX_TILE_TASKS` at its default** (available CPU parallelism,
+  with four as a fallback) in the example server. A lower effective limit can
+  increase queue time under load. Named datasets share a CPU limiter sized to the
+  larger of `ASYNC_GEOTIFF_MAX_DECODE_TASKS` and `ASYNC_GEOTIFF_MAX_TILE_TASKS`.
+  In library code, configure the tiler with `TilerConfig::max_blocking_tasks`.
 - **Concurrent in-flight single-flight.** When multiple requests race for the
   same uncached block, only the first fetches and decodes it; the rest wait on
   the result channel. If the owner is canceled (client disconnect), waiters

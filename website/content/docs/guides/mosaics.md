@@ -86,8 +86,7 @@ three limits through the builder:
 ```rust
 use std::sync::Arc;
 
-use async_geotiff::io::block_cache::BlockCache;
-use async_geotiff::io::cache::CacheConfig;
+use async_geotiff::io::{BlockCache, CacheConfig};
 use async_geotiff::mosaic::{HttpAccessPolicy, MosaicConfig, MosaicTiler};
 
 let cache = Arc::new(BlockCache::new(CacheConfig::default()));

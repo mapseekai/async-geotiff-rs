@@ -123,6 +123,45 @@ async fn invalid_tile_coordinates_are_rejected_by_public_tiler() {
 }
 
 #[tokio::test]
+async fn warp_reports_missing_style_band_at_the_renderer_path() {
+    let reader = Arc::new(
+        CogReader::open_object_store(fixture_store().await, "a")
+            .await
+            .unwrap(),
+    );
+    let tiler = Tiler::new(reader);
+    let style = TileStyle::from_raster_query("version=3.0&type=gray&bidx=4").unwrap();
+    assert!(matches!(
+        tiler.warp_tile(local_coord(), &style).await,
+        Err(AgError::Query { name, msg })
+            if name == "/renderer" && msg == "referenced source band does not exist"
+    ));
+}
+
+#[tokio::test]
+async fn raster_style_rejects_tagged_alpha_with_or_without_a_mask() {
+    let style = TileStyle::default();
+    for (alpha, with_mask) in [(1, false), (2, true)] {
+        let store = Arc::new(InMemory::new());
+        store
+            .put(
+                &ObjectPath::from("alpha"),
+                fixtures::alpha_fixture(&[alpha], with_mask).into(),
+            )
+            .await
+            .unwrap();
+        let reader = Arc::new(CogReader::open_object_store(store, "alpha").await.unwrap());
+        let tiler = Tiler::new(reader);
+        for error in [
+            tiler.tile(coord(), &style).await.unwrap_err(),
+            tiler.warp_tile(coord(), &style).await.unwrap_err(),
+        ] {
+            assert!(matches!(error, AgError::Query { name, .. } if name == "source_alpha"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn passthrough_uses_the_destination_grid() {
     let store = Arc::new(InMemory::new());
     store
