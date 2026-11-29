@@ -1,0 +1,196 @@
+# 这是路由与核验快照，不是锁文件；提交问题时重新解析实际版本并核对绑定。
+# 下列自有库使用同一个 Linear 工作区和团队。提交前重验项目 UUID 和仓库链接。
+schema_version = 1
+verified_on = "2026-10-30"
+source_commit = "f8a7b0299c7bd39008661c3783545578344d4a9e"
+
+[project]
+name = "async-geotiff-rs"
+repository = "https://github.com/mapseekai/async-geotiff-rs"
+cargo_workspace_members = ["async-geotiff@0.13.0"]
+go_main_module = "github.com/mapseekai/async-geotiff-rs/website"
+external_workspace_packages = []
+linear_project_id = "85124b78-ffda-4c30-8ab3-16cc09ded08e"
+linear_project_identifier = "P-MAP-9"
+linear_project_url = "https://linear.app/mapseekai/project/async-geotiff-rs-1d9e516f395f"
+linear_repository_url = "https://github.com/mapseekai/async-geotiff-rs"
+linear_resource_id = "f7b18447-8719-49d3-82c7-504c2fba9ff5"
+binding_evidence = "The source Git origin, Notion project record and Linear project repository link identify the same repository."
+
+[linear]
+workspace_id = "8ef7e438-d1e3-4574-a640-87819ec59b6b"
+workspace_name = "mapseekai"
+workspace_url = "https://linear.app/mapseekai"
+team_id = "4bd36347-5e33-4e3a-9c4c-a1ca106cc431"
+team_key = "MAP"
+verified_on = "2026-11-29"
+
+[inventory]
+manifests = ["Cargo.toml", "website/go.mod"]
+lockfiles = ["Cargo.lock", "website/go.sum"]
+cargo_lock_sha256 = "dd4c32c4c188e53514a077a107299500ec9e5372a495dcc8c48fefed4793e9b7"
+cargo_lock_packages = 529
+cargo_lock_external_packages = 528
+cargo_cached_external_packages = 516
+cargo_published_metadata_only_packages = 12
+cargo_external_repository_metadata_checked = 528
+cargo_target = "aarch64-apple-darwin"
+cargo_features = "all-features (discovery coverage, not the default runtime)"
+cargo_resolved_packages = 431
+cargo_external_direct_package_ids = 38
+cargo_external_direct_names = 37
+cargo_external_transitive_only_package_ids = 392
+owned_external_direct_names = ["raffine", "raster-style"]
+owned_external_transitive_only_names = []
+node_manifests = []
+node_lockfiles = []
+node_modules_present = false
+owned_npm_packages = []
+emap_present = false
+cargo_evidence = "cargo metadata --locked --offline --all-features --filter-platform aarch64-apple-darwin --format-version 1; scan repository/homepage in all 516 cached external Cargo manifests and Cargo.lock; no Git/path override."
+go_evidence = "GOPROXY=off GOTOOLCHAIN=local go list -m -json all in website: main module plus cached github.com/pgsty/oink@v1.0.0 only."
+node_evidence = "No package.json/npm lockfile or node_modules in this project. Three versioned CDN imports in examples are recorded separately; npm view verified publication repository metadata."
+
+[gaps]
+third_party_linear = "No verified Linear project/resource for third-party entries below or other third-party transitive crates. Resolve ownership and search current projects when a concrete finding arises; otherwise retain a pending draft, never route everything to async-geotiff."
+all_platform_execution = "Unfiltered offline metadata failed on uncached openssl@0.10.80. Host all-features metadata succeeded. Repository metadata for all 12 uncached lock entries was separately read from published .crate archives in /tmp and checked against Cargo.lock SHA256; no package was installed. Other platforms were not built or run."
+uncached_lock_packages = ["openssl@0.10.80", "openssl-sys@0.9.116", "windows-sys@0.48.0", "windows-targets@0.48.5", "windows_aarch64_gnullvm@0.48.5", "windows_aarch64_msvc@0.48.5", "windows_i686_gnu@0.48.5", "windows_i686_msvc@0.48.5", "windows_x86_64_gnu@0.48.5", "windows_x86_64_gnullvm@0.48.5", "windows_x86_64_msvc@0.48.5", "winreg@0.50.0"]
+
+[cargo.owned.raffine]
+manifest = "Cargo.toml"
+requirement = "0.2"
+resolved_versions = ["0.2.0"]
+relationship = "external direct registry dependency"
+published_repository = "https://github.com/zwishing/raffine"
+repository = "https://github.com/mapseekai/raffine"
+github_repository_id = 1000906118
+is_fork = false
+published_commit = "4034ea964e342d0d49a79915f258b350a5ec2190"
+path_in_repository = "."
+linear_project_id = "5aaa96a3-8aba-47b0-a8a8-6079294abae0"
+linear_project_identifier = "P-MAP-26"
+linear_project_url = "https://linear.app/mapseekai/project/raffine-543adcb4df0e"
+linear_repository_url = "https://github.com/mapseekai/raffine"
+linear_resource_id = "e0f13129-4f3f-438b-abb6-508b64c4effa"
+binding_status = "verified"
+evidence = "Installed Cargo.toml and .cargo_vcs_info.json identify the release. GitHub redirects zwishing/raffine to mapseekai/raffine and serves the release commit. The existing Linear raffine project links to the verified GitHub release source."
+route = "Generic affine transform algorithms and API; caller-side GeoTransform construction remains in async-geotiff."
+
+[cargo.owned.raster-style]
+manifest = "Cargo.toml"
+requirement = "=0.4.0"
+resolved_versions = ["0.4.0"]
+relationship = "external direct registry dependency; upstream monorepo package, not this Cargo workspace"
+published_repository = "https://github.com/mapseekai/raster-style"
+repository = "https://github.com/mapseekai/raster-style"
+github_repository_id = 1380609140
+is_fork = false
+published_commit = "57edd5585c59c5d5601242e9a6f78a1f04aff51a"
+path_in_repository = "crates/raster-style"
+linear_project_id = "13319c95-6d1d-4820-ac18-b8909ee7d72f"
+linear_project_identifier = "P-MAP-14"
+linear_project_url = "https://linear.app/mapseekai/project/raster-style-1f6b5895058c"
+linear_repository_url = "https://github.com/mapseekai/raster-style"
+linear_resource_id = "1cb890e9-c922-4bd2-83ce-bd00ca4e96ec"
+binding_status = "verified"
+evidence = "Installed Cargo.toml and .cargo_vcs_info.json identify the release. GitHub API verified the owner, non-fork status and release commit during inventory. Linear project resources link to the same repository."
+route = "Raster Style protocol, JSON/Q3 codecs, schema validation and shared SDK contract; renderer implementation and adapter restrictions remain in async-geotiff."
+
+# Direct third-party packages: repository from installed package metadata, not inferred from name.
+# direct_versions are root edges; resolved_versions include indirect copies in host all-features resolution.
+# No Linear binding is implied by these repository URLs; current GitHub migration/fork ownership must be checked before reporting.
+[cargo.third_party]
+"approx" = { direct_versions = ["0.5.1"], resolved_versions = ["0.5.1"], manifest_keys = ["approx"], kinds = ["dev-dependencies"], repository = "https://github.com/brendanzab/approx" }
+"async-tiff" = { direct_versions = ["0.4.0"], resolved_versions = ["0.4.0"], manifest_keys = ["async-tiff"], kinds = ["dependencies"], repository = "https://github.com/developmentseed/async-tiff" }
+"async-trait" = { direct_versions = ["0.1.89"], resolved_versions = ["0.1.89"], manifest_keys = ["async-trait"], kinds = ["dependencies"], repository = "https://github.com/dtolnay/async-trait" }
+"axum" = { direct_versions = ["0.8.9"], resolved_versions = ["0.8.9"], manifest_keys = ["axum"], kinds = ["dev-dependencies"], repository = "https://github.com/tokio-rs/axum" }
+"bitflags" = { direct_versions = ["2.11.1"], resolved_versions = ["1.3.2", "2.11.1"], manifest_keys = ["bitflags"], kinds = ["dependencies"], repository = "https://github.com/bitflags/bitflags" }
+"bytemuck" = { direct_versions = ["1.25.0"], resolved_versions = ["1.25.0"], manifest_keys = ["bytemuck"], kinds = ["dependencies"], repository = "https://github.com/Lokathor/bytemuck" }
+"bytes" = { direct_versions = ["1.12.1"], resolved_versions = ["1.12.1"], manifest_keys = ["bytes"], kinds = ["dependencies"], repository = "https://github.com/tokio-rs/bytes" }
+"colorous" = { direct_versions = ["1.0.16"], resolved_versions = ["1.0.16"], manifest_keys = ["colorous"], kinds = ["dependencies"], repository = "https://github.com/dtolnay/colorous" }
+"console-subscriber" = { direct_versions = ["0.5.0"], resolved_versions = ["0.5.0"], manifest_keys = ["console-subscriber"], kinds = ["dependencies"], repository = "https://github.com/tokio-rs/console/" }
+"criterion" = { direct_versions = ["0.8.2"], resolved_versions = ["0.8.2"], manifest_keys = ["criterion"], kinds = ["dev-dependencies"], repository = "https://github.com/criterion-rs/criterion.rs" }
+"fast_image_resize" = { direct_versions = ["6.0.0"], resolved_versions = ["6.0.0"], manifest_keys = ["fast_image_resize"], kinds = ["dependencies"], repository = "https://github.com/cykooz/fast_image_resize" }
+"flate2" = { direct_versions = ["1.1.9"], resolved_versions = ["1.1.9"], manifest_keys = ["flate2"], kinds = ["dependencies"], repository = "https://github.com/rust-lang/flate2-rs" }
+"futures" = { direct_versions = ["0.3.32"], resolved_versions = ["0.3.32"], manifest_keys = ["futures"], kinds = ["dependencies"], repository = "https://github.com/rust-lang/futures-rs" }
+"futures-util" = { direct_versions = ["0.3.32"], resolved_versions = ["0.3.32"], manifest_keys = ["futures-util"], kinds = ["dependencies"], repository = "https://github.com/rust-lang/futures-rs" }
+"image" = { direct_versions = ["0.25.10"], resolved_versions = ["0.25.10"], manifest_keys = ["image"], kinds = ["dependencies"], repository = "https://github.com/image-rs/image" }
+"jpeg-decoder" = { direct_versions = ["0.3.2"], resolved_versions = ["0.3.2"], manifest_keys = ["jpeg-decoder"], kinds = ["dependencies"], repository = "https://github.com/image-rs/jpeg-decoder" }
+"moka" = { direct_versions = ["0.12.15"], resolved_versions = ["0.12.15"], manifest_keys = ["moka"], kinds = ["dependencies", "dev-dependencies"], repository = "https://github.com/moka-rs/moka" }
+"ndarray" = { direct_versions = ["0.17.2"], resolved_versions = ["0.17.2"], manifest_keys = ["ndarray"], kinds = ["dependencies"], repository = "https://github.com/rust-ndarray/ndarray" }
+"object_store" = { direct_versions = ["0.14.2"], resolved_versions = ["0.14.2"], manifest_keys = ["object_store"], kinds = ["dependencies"], repository = "https://github.com/apache/arrow-rs-object-store" }
+"proj" = { direct_versions = ["0.31.0"], resolved_versions = ["0.31.0"], manifest_keys = ["proj"], kinds = ["dependencies"], repository = "https://github.com/georust/proj" }
+"quick-xml" = { direct_versions = ["0.39.4"], resolved_versions = ["0.39.4", "0.41.0"], manifest_keys = ["quick-xml"], kinds = ["dependencies"], repository = "https://github.com/tafia/quick-xml" }
+"rayon" = { direct_versions = ["1.12.0"], resolved_versions = ["1.12.0"], manifest_keys = ["rayon"], kinds = ["dependencies"], repository = "https://github.com/rayon-rs/rayon" }
+"reqwest" = { direct_versions = ["0.11.27", "0.13.3"], resolved_versions = ["0.11.27", "0.13.3"], manifest_keys = ["reqwest", "reqwest_stac"], kinds = ["dependencies"], repository = "https://github.com/seanmonstar/reqwest" }
+"serde" = { direct_versions = ["1.0.228"], resolved_versions = ["1.0.228"], manifest_keys = ["serde"], kinds = ["dependencies"], repository = "https://github.com/serde-rs/serde" }
+"serde_json" = { direct_versions = ["1.0.149"], resolved_versions = ["1.0.149"], manifest_keys = ["serde_json"], kinds = ["dependencies", "dev-dependencies"], repository = "https://github.com/serde-rs/json" }
+"stac-client" = { direct_versions = ["0.3.0"], resolved_versions = ["0.3.0"], manifest_keys = ["stac-client"], kinds = ["dependencies"], repository = "https://github.com/Wayfinder-Foundry/stac-client-rs" }
+"tempfile" = { direct_versions = ["3.27.0"], resolved_versions = ["3.27.0"], manifest_keys = ["tempfile"], kinds = ["dev-dependencies"], repository = "https://github.com/Stebalien/tempfile" }
+"thiserror" = { direct_versions = ["2.0.18"], resolved_versions = ["1.0.69", "2.0.18"], manifest_keys = ["thiserror"], kinds = ["dependencies"], repository = "https://github.com/dtolnay/thiserror" }
+"tile-grid" = { direct_versions = ["0.6.2"], resolved_versions = ["0.6.2"], manifest_keys = ["tile-grid"], kinds = ["dependencies"], repository = "https://github.com/pka/tile-grid" }
+"tokio" = { direct_versions = ["1.52.3"], resolved_versions = ["1.52.3"], manifest_keys = ["tokio"], kinds = ["dependencies", "dev-dependencies"], repository = "https://github.com/tokio-rs/tokio" }
+"tracing" = { direct_versions = ["0.1.44"], resolved_versions = ["0.1.44"], manifest_keys = ["tracing"], kinds = ["dependencies"], repository = "https://github.com/tokio-rs/tracing" }
+"tracing-subscriber" = { direct_versions = ["0.3.23"], resolved_versions = ["0.3.23"], manifest_keys = ["tracing-subscriber"], kinds = ["dev-dependencies"], repository = "https://github.com/tokio-rs/tracing" }
+"url" = { direct_versions = ["2.5.8"], resolved_versions = ["2.5.8"], manifest_keys = ["url"], kinds = ["dependencies"], repository = "https://github.com/servo/rust-url" }
+"weezl" = { direct_versions = ["0.1.12"], resolved_versions = ["0.1.12", "0.2.1"], manifest_keys = ["weezl"], kinds = ["dependencies"], repository = "https://github.com/image-rs/weezl" }
+"zstd" = { direct_versions = ["0.13.3"], resolved_versions = ["0.13.3", "0.14.0"], manifest_keys = ["zstd"], kinds = ["dependencies"], repository = "https://github.com/gyscos/zstd-rs" }
+
+[cargo.transitive]
+policy = "Use Cargo.lock and current cargo metadata resolve.nodes for every transitive package; inspect its installed manifest repository/homepage and fork/redirect ownership before resolving the Linear project. No separate duplicate lockfile is maintained here."
+owned_scan_result = "No additional zwishing/mapseekai repository or homepage was found among all 528 locked external packages: 516 cached manifests plus 12 checksum-verified published manifests. All 430 external packages in host all-features resolution are cached. Repository-name prefix scanning is discovery only; actual target ownership is rechecked when a finding arises."
+
+# Concrete lower-layer routing examples, not an exhaustive duplicate of Cargo.lock.
+[cargo.transitive.examples]
+"proj-sys" = { resolved_versions = ["0.27.0"], repository = "https://github.com/georust/proj" }
+"jsonschema" = { resolved_versions = ["0.58.6"], repository = "https://github.com/Stranger6667/jsonschema" }
+"serde_json_canonicalizer" = { resolved_versions = ["0.3.2"], repository = "https://github.com/evik42/serde-json-canonicalizer" }
+
+[go.third_party.oink]
+module = "github.com/pgsty/oink"
+resolved_versions = ["v1.0.0"]
+repository = "https://github.com/pgsty/oink"
+manifest = "website/go.mod"
+lockfile = "website/go.sum"
+relationship = "external direct Hugo theme module, cached locally"
+binding_status = "unmapped"
+
+# CDN dependencies are referenced by examples, not installed node_modules packages or eMAP plugins.
+[cdn.leaflet]
+package = "leaflet"
+version = "1.9.4"
+repository = "https://github.com/Leaflet/Leaflet"
+source = "examples/leaflet.html"
+url = "https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"
+binding_status = "unmapped"
+
+[cdn.ol]
+package = "ol"
+version = "9.2.4"
+repository = "https://github.com/openlayers/openlayers"
+source = "examples/openlayers.html"
+url = "https://cdn.jsdelivr.net/npm/ol@9.2.4/dist/ol.js"
+binding_status = "unmapped"
+
+[cdn.maplibre-gl]
+package = "maplibre-gl"
+version = "5.24.0"
+repository = "https://github.com/maplibre/maplibre-gl-js"
+source = "examples/maplibre.html"
+url = "https://unpkg.com/maplibre-gl@5.24.0/dist/maplibre-gl.js"
+binding_status = "unmapped"
+
+# Uncached lock entries verified from checksum-matched published archives, not installed or executed.
+[published_metadata_only]
+openssl = { versions = ["0.10.80"], repository = "https://github.com/rust-openssl/rust-openssl" }
+openssl-sys = { versions = ["0.9.116"], repository = "https://github.com/rust-openssl/rust-openssl" }
+windows-sys = { versions = ["0.48.0"], repository = "https://github.com/microsoft/windows-rs" }
+windows-targets = { versions = ["0.48.5"], repository = "https://github.com/microsoft/windows-rs" }
+windows_aarch64_gnullvm = { versions = ["0.48.5"], repository = "https://github.com/microsoft/windows-rs" }
+windows_aarch64_msvc = { versions = ["0.48.5"], repository = "https://github.com/microsoft/windows-rs" }
+windows_i686_gnu = { versions = ["0.48.5"], repository = "https://github.com/microsoft/windows-rs" }
+windows_i686_msvc = { versions = ["0.48.5"], repository = "https://github.com/microsoft/windows-rs" }
+windows_x86_64_gnu = { versions = ["0.48.5"], repository = "https://github.com/microsoft/windows-rs" }
+windows_x86_64_gnullvm = { versions = ["0.48.5"], repository = "https://github.com/microsoft/windows-rs" }
+windows_x86_64_msvc = { versions = ["0.48.5"], repository = "https://github.com/microsoft/windows-rs" }
+winreg = { versions = ["0.50.0"], repository = "https://github.com/gentoo90/winreg-rs" }
