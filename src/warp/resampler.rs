@@ -70,8 +70,8 @@ pub enum Resampling {
 
 impl Resampling {
     /// Parse a lowercase kernel name; aliases are `bicubic`, `cubicspline`, and `lanczos3`.
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
             "nearest" => Some(Self::Nearest),
             "bilinear" => Some(Self::Bilinear),
             "cubic" | "bicubic" => Some(Self::Cubic),
@@ -251,10 +251,10 @@ impl Resampling {
     pub fn sample_average(
         self,
         band: &BandView<'_>,
-        sc: f64,
-        sr: f64,
-        rx: f64,
-        ry: f64,
+        col: f64,
+        row: f64,
+        half_width: f64,
+        half_height: f64,
         fill: f64,
     ) -> f64 {
         let view = &band.data;
@@ -264,27 +264,31 @@ impl Resampling {
             return fill;
         }
         // PROJ can emit NaN/inf for unmapped pixels; treat as no data.
-        if !sc.is_finite() || !sr.is_finite() {
+        if !col.is_finite() || !row.is_finite() {
             return fill;
         }
-        if !rx.is_finite() || !ry.is_finite() || rx <= 0.0 || ry <= 0.0 {
+        if !half_width.is_finite()
+            || !half_height.is_finite()
+            || half_width <= 0.0
+            || half_height <= 0.0
+        {
             return fill;
         }
-        if rx < 0.5 && ry < 0.5 {
-            return Self::Nearest.sample_masked(band, sc, sr, fill);
+        if half_width < 0.5 && half_height < 0.5 {
+            return Self::Nearest.sample_masked(band, col, row, fill);
         }
-        let c_lo = (sc - rx + 0.5).floor().max(0.0) as usize;
-        let c_hi = ((sc + rx + 0.5).ceil() as i64).clamp(0, w as i64) as usize;
-        let r_lo = (sr - ry + 0.5).floor().max(0.0) as usize;
-        let r_hi = ((sr + ry + 0.5).ceil() as i64).clamp(0, h as i64) as usize;
+        let c_lo = (col - half_width + 0.5).floor().max(0.0) as usize;
+        let c_hi = ((col + half_width + 0.5).ceil() as i64).clamp(0, w as i64) as usize;
+        let r_lo = (row - half_height + 0.5).floor().max(0.0) as usize;
+        let r_hi = ((row + half_height + 0.5).ceil() as i64).clamp(0, h as i64) as usize;
 
         let contig = view.as_slice();
         let mask_contig = valid.and_then(|m| m.as_slice());
         debug_assert!(contig.is_none() || view.is_standard_layout());
         debug_assert!(valid.is_none_or(|m| mask_contig.is_none() || m.is_standard_layout()));
-        let mut sum = 0.0;
+        let mut weighted_sum = 0.0;
         let mut scale = 1.0;
-        let mut total = 0.0;
+        let mut weight_sum = 0.0;
         for r in r_lo..r_hi {
             for c in c_lo..c_hi {
                 let ok = match (mask_contig, valid) {
@@ -299,15 +303,19 @@ impl Resampling {
                     Some(s) => s[r * w + c],
                     None => view[[r, c]],
                 };
-                let dx = ((sc + rx).min(c as f64 + 0.5) - (sc - rx).max(c as f64 - 0.5)).max(0.0);
-                let dy = ((sr + ry).min(r as f64 + 0.5) - (sr - ry).max(r as f64 - 0.5)).max(0.0);
+                let dx = ((col + half_width).min(c as f64 + 0.5)
+                    - (col - half_width).max(c as f64 - 0.5))
+                .max(0.0);
+                let dy = ((row + half_height).min(r as f64 + 0.5)
+                    - (row - half_height).max(r as f64 - 0.5))
+                .max(0.0);
                 let area = dx * dy;
                 if area > 0.0 {
-                    add_weighted_sum(&mut sum, &mut total, &mut scale, val, area);
+                    add_weighted_sum(&mut weighted_sum, &mut weight_sum, &mut scale, val, area);
                 }
             }
         }
-        weighted_mean(sum, total, fill)
+        weighted_mean(weighted_sum, weight_sum, fill)
     }
 
     /// Area-weighted sampling of a four-corner source pixel footprint.
@@ -435,10 +443,10 @@ impl Resampling {
     pub fn sample_mode(
         self,
         band: &BandView<'_>,
-        sc: f64,
-        sr: f64,
-        rx: f64,
-        ry: f64,
+        col: f64,
+        row: f64,
+        half_width: f64,
+        half_height: f64,
         fill: f64,
     ) -> f64 {
         let view = &band.data;
@@ -447,22 +455,26 @@ impl Resampling {
         if w == 0 || h == 0 {
             return fill;
         }
-        if !sc.is_finite() || !sr.is_finite() {
+        if !col.is_finite() || !row.is_finite() {
             return fill;
         }
         // Sub-pixel footprint => nearest (NOT bilinear — no interpolation).
-        if !rx.is_finite() || !ry.is_finite() || rx < 0.0 || ry < 0.0 {
+        if !half_width.is_finite()
+            || !half_height.is_finite()
+            || half_width < 0.0
+            || half_height < 0.0
+        {
             return fill;
         }
-        if rx < 0.5 && ry < 0.5 {
-            return Self::Nearest.sample_masked(band, sc, sr, fill);
+        if half_width < 0.5 && half_height < 0.5 {
+            return Self::Nearest.sample_masked(band, col, row, fill);
         }
-        let c_lo = ((sc - rx).ceil().max(0.0)) as usize;
-        let c_hi = ((sc + rx).floor() as i64).min(w as i64 - 1);
-        let r_lo = ((sr - ry).ceil().max(0.0)) as usize;
-        let r_hi = ((sr + ry).floor() as i64).min(h as i64 - 1);
+        let c_lo = ((col - half_width).ceil().max(0.0)) as usize;
+        let c_hi = ((col + half_width).floor() as i64).min(w as i64 - 1);
+        let r_lo = ((row - half_height).ceil().max(0.0)) as usize;
+        let r_hi = ((row + half_height).floor() as i64).min(h as i64 - 1);
         if c_hi < 0 || r_hi < 0 {
-            return Self::Nearest.sample_masked(band, sc, sr, fill);
+            return Self::Nearest.sample_masked(band, col, row, fill);
         }
         let (c_hi, r_hi) = (c_hi as usize, r_hi as usize);
 
@@ -470,7 +482,7 @@ impl Resampling {
         // bound, leaving an empty box. Fall back to Nearest rather than emit a
         // spurious nodata hole.
         if c_lo > c_hi || r_lo > r_hi {
-            return Self::Nearest.sample_masked(band, sc, sr, fill);
+            return Self::Nearest.sample_masked(band, col, row, fill);
         }
 
         mode_from_samples(
@@ -522,17 +534,17 @@ impl Resampling {
             && corners[2].1 == corners[3].1
             && corners[0].0 == corners[3].0
             && corners[1].0 == corners[2].0;
-        let mut centers = 0;
+        let mut center_count = 0;
         let value = mode_from_samples(
             (r0..r1)
                 .flat_map(|r| (c0..c1).map(move |c| (r, c)))
                 .filter(|&(r, c)| rectangular || point_in_footprint((c as f64, r as f64), &corners))
-                .inspect(|_| centers += 1)
+                .inspect(|_| center_count += 1)
                 .filter(|&(r, c)| valid.is_none_or(|m| m[[r, c]]))
                 .map(|(r, c)| view[[r, c]]),
             fill,
         );
-        if centers == 0 {
+        if center_count == 0 {
             // Thin footprints may contain no center; retain nearest fallback.
             Self::Nearest.sample_masked(band, sample_center.0, sample_center.1, fill)
         } else {
@@ -541,28 +553,34 @@ impl Resampling {
     }
 }
 
-fn add_weighted_sum(sum: &mut f64, total: &mut f64, scale: &mut f64, value: f64, weight: f64) {
+fn add_weighted_sum(
+    weighted_sum: &mut f64,
+    weight_sum: &mut f64,
+    scale: &mut f64,
+    value: f64,
+    weight: f64,
+) {
     let mut term = value * (weight * *scale);
     // Scale only on overflow so ordinary sums retain their rounding behavior.
-    if sum.is_finite() && value.is_finite() && weight.is_finite() {
-        while (*sum + term).is_infinite() {
-            *sum *= 0.5;
-            *total *= 0.5;
+    if weighted_sum.is_finite() && value.is_finite() && weight.is_finite() {
+        while (*weighted_sum + term).is_infinite() {
+            *weighted_sum *= 0.5;
+            *weight_sum *= 0.5;
             *scale *= 0.5;
             term = value * (weight * *scale);
         }
     }
-    *sum += term;
-    *total += weight * *scale;
+    *weighted_sum += term;
+    *weight_sum += weight * *scale;
 }
 
-fn weighted_mean(sum: f64, total: f64, fill: f64) -> f64 {
-    if total <= 0.0 {
+fn weighted_mean(weighted_sum: f64, weight_sum: f64, fill: f64) -> f64 {
+    if weight_sum <= 0.0 {
         return fill;
     }
-    let mean = sum / total;
+    let mean = weighted_sum / weight_sum;
     // Positive weights cannot put a finite-input mean beyond the F64 range.
-    if sum.is_finite() && mean.is_infinite() {
+    if weighted_sum.is_finite() && mean.is_infinite() {
         mean.signum() * f64::MAX
     } else {
         mean
@@ -570,14 +588,20 @@ fn weighted_mean(sum: f64, total: f64, fill: f64) -> f64 {
 }
 
 fn convolution_mean(samples: impl Iterator<Item = (f64, f64)> + Clone, fill: f64) -> f64 {
-    let (mut sum, mut total, mut scale) = (0.0, 0.0, 1.0);
+    let (mut weighted_sum, mut weight_sum, mut scale) = (0.0, 0.0, 1.0);
     for (value, weight) in samples.clone() {
-        add_weighted_sum(&mut sum, &mut total, &mut scale, value, weight);
+        add_weighted_sum(
+            &mut weighted_sum,
+            &mut weight_sum,
+            &mut scale,
+            value,
+            weight,
+        );
     }
-    if total == 0.0 || !sum.is_finite() {
+    if weight_sum == 0.0 || !weighted_sum.is_finite() {
         return fill;
     }
-    let mean = sum / total;
+    let mean = weighted_sum / weight_sum;
     if mean.is_finite() {
         return mean;
     }

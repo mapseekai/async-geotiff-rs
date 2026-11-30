@@ -8,10 +8,10 @@ mod fixtures;
 use async_geotiff::{
     error::AgError,
     io::{CogReader, ReaderConfig},
-    resource::WorkBudget,
     style::TileStyle,
     tiler::Tiler,
     tms::TileCoord,
+    work_budget::WorkBudget,
 };
 use fixtures::{coord, fixture_store, local_coord, world_fixture};
 use object_store::{memory::InMemory, path::Path as ObjectPath, ObjectStoreExt};
@@ -306,7 +306,7 @@ fn cancelled_decode_keeps_admission_until_job_exits() {
     use async_geotiff::{
         io::ReaderConfig,
         request::{RequestCancellation, RequestLimiter, RequestOptions},
-        resource::WorkBudget,
+        work_budget::WorkBudget,
         CpuLimiter,
     };
     use axum::{
@@ -327,35 +327,44 @@ fn cancelled_decode_keeps_admission_until_job_exits() {
             let gate = Arc::new(AtomicBool::new(false));
             let received = Arc::new(tokio::sync::Notify::new());
             let respond = Arc::new(tokio::sync::Notify::new());
-            let (g, rx, tx) = (gate.clone(), received.clone(), respond.clone());
+            let (route_gate, route_received, route_respond) =
+                (gate.clone(), received.clone(), respond.clone());
             let fixture = Arc::new(world_fixture(0.0, None));
             let app = Router::new().route(
                 "/a.tif",
                 get(move |headers: HeaderMap| {
-                    let (g, rx, tx, fixture) = (g.clone(), rx.clone(), tx.clone(), fixture.clone());
+                    let (gate, received, respond, fixture) = (
+                        route_gate.clone(),
+                        route_received.clone(),
+                        route_respond.clone(),
+                        fixture.clone(),
+                    );
                     async move {
-                        let (a, b) = headers["range"]
+                        let (start, end) = headers["range"]
                             .to_str()
                             .unwrap()
                             .strip_prefix("bytes=")
                             .unwrap()
                             .split_once('-')
                             .unwrap();
-                        let (a, b) = (
-                            a.parse::<usize>().unwrap(),
-                            b.parse::<usize>().unwrap().min(fixture.len() - 1),
+                        let (start, end) = (
+                            start.parse::<usize>().unwrap(),
+                            end.parse::<usize>().unwrap().min(fixture.len() - 1),
                         );
-                        if g.swap(false, Ordering::SeqCst) {
-                            rx.notify_one();
-                            tx.notified().await;
+                        if gate.swap(false, Ordering::SeqCst) {
+                            received.notify_one();
+                            respond.notified().await;
                         }
                         (
                             StatusCode::PARTIAL_CONTENT,
                             [
                                 ("etag", "\"v1\"".to_owned()),
-                                ("content-range", format!("bytes {a}-{b}/{}", fixture.len())),
+                                (
+                                    "content-range",
+                                    format!("bytes {start}-{end}/{}", fixture.len()),
+                                ),
                             ],
-                            fixture[a..=b].to_vec(),
+                            fixture[start..=end].to_vec(),
                         )
                     }
                 }),
@@ -445,7 +454,7 @@ fn cancelled_decode_keeps_admission_until_job_exits() {
 }
 
 #[tokio::test]
-async fn incompatible_statistics_scope_errors_even_outside_coverage() {
+async fn statistics_scope_mismatch_fails_outside_coverage() {
     let store = Arc::new(InMemory::new());
     store
         .put(&ObjectPath::from("scope"), world_fixture(0., None).into())
@@ -463,7 +472,7 @@ async fn incompatible_statistics_scope_errors_even_outside_coverage() {
 
 #[tokio::test]
 async fn statistics_respects_tiler_work_budget() {
-    use async_geotiff::resource::WorkBudget;
+    use async_geotiff::work_budget::WorkBudget;
     let store = Arc::new(InMemory::new());
     store
         .put(
@@ -494,7 +503,7 @@ async fn statistics_respects_tiler_work_budget() {
     );
 }
 
-async fn tiler(budget: &WorkBudget) -> Tiler {
+async fn tiler_with_budget(budget: &WorkBudget) -> Tiler {
     let mut config = ReaderConfig::default();
     config.work_budget = budget.clone();
     let reader = CogReader::builder()
@@ -508,7 +517,7 @@ async fn tiler(budget: &WorkBudget) -> Tiler {
 #[tokio::test]
 async fn tile_bursts_succeed_with_bounded_memory_and_stable_pixels() {
     let budget = WorkBudget::new(24 * 1024 * 1024);
-    let tiler = tiler(&budget).await;
+    let tiler = tiler_with_budget(&budget).await;
     let style = TileStyle::default();
     let mut expected = None;
     for _ in 0..2 {
@@ -534,7 +543,7 @@ async fn tile_bursts_succeed_with_bounded_memory_and_stable_pixels() {
 #[tokio::test]
 async fn warp_bursts_share_the_same_backpressure_boundary() {
     let budget = WorkBudget::new(24 * 1024 * 1024);
-    let tiler = tiler(&budget).await;
+    let tiler = tiler_with_budget(&budget).await;
     let style = TileStyle::default();
     let results =
         futures_util::future::join_all((0..16).map(|_| tiler.warp_tile(local_coord(), &style)))

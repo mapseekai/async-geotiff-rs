@@ -15,11 +15,11 @@ use std::sync::{
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
 #[derive(Debug)]
-struct State {
+struct BudgetState {
     limit: u64,
     used: AtomicU64,
     peak: AtomicU64,
-    requests: Arc<RwLock<()>>,
+    retry_gate: Arc<RwLock<()>>,
 }
 
 /// Byte allowance shared by clones for active buffers and retained reader metadata.
@@ -29,7 +29,7 @@ struct State {
 /// residency and completed images owned by callers have separate lifetimes and
 /// are not covered by this allowance.
 #[derive(Clone, Debug)]
-pub struct WorkBudget(Arc<State>);
+pub struct WorkBudget(Arc<BudgetState>);
 
 /// Retained by request contexts, including jobs that outlive cancellation.
 #[derive(Debug)]
@@ -44,7 +44,7 @@ pub struct WorkReservation(Arc<Lease>);
 
 #[derive(Debug)]
 struct Lease {
-    state: Arc<State>,
+    state: Arc<BudgetState>,
     bytes: u64,
 }
 
@@ -52,11 +52,11 @@ impl WorkBudget {
     /// Create an independent allowance with an exact byte limit.
     /// A zero limit permits only zero-byte reservations; it does not disable checks.
     pub fn new(limit_bytes: u64) -> Self {
-        Self(Arc::new(State {
+        Self(Arc::new(BudgetState {
             limit: limit_bytes,
             used: AtomicU64::new(0),
             peak: AtomicU64::new(0),
-            requests: Arc::new(RwLock::new(())),
+            retry_gate: Arc::new(RwLock::new(())),
         }))
     }
 
@@ -80,7 +80,7 @@ impl WorkBudget {
     {
         context.check()?;
         let result = {
-            let permit = self.0.requests.clone().read_owned().await;
+            let permit = self.0.retry_gate.clone().read_owned().await;
             let attempt = context.with_work_admission(WorkAdmission::Shared { _permit: permit });
             attempt.check()?;
             attempt.scope(work(attempt.clone())).await
@@ -95,7 +95,7 @@ impl WorkBudget {
             limit_bytes = self.0.limit,
             "retrying request after working-memory pressure"
         );
-        let permit = self.0.requests.clone().write_owned().await;
+        let permit = self.0.retry_gate.clone().write_owned().await;
         let attempt = context.with_work_admission(WorkAdmission::Exclusive { _permit: permit });
         attempt.check()?;
         attempt.scope(work(attempt.clone())).await
@@ -221,7 +221,7 @@ mod tests {
         assert_eq!(budget.used_bytes(), 0);
         assert!(budget.peak_bytes() <= 100);
         assert_eq!(limiter.available_permits(), 2);
-        assert!(budget.0.requests.try_write().is_ok());
+        assert!(budget.0.retry_gate.try_write().is_ok());
     }
 
     #[tokio::test]
@@ -315,7 +315,7 @@ mod tests {
     async fn original_deadline_includes_exclusive_queue_wait() {
         let budget = WorkBudget::new(100);
         let limiter = RequestLimiter::new(1);
-        let held = budget.0.requests.clone().read_owned().await;
+        let held = budget.0.retry_gate.clone().read_owned().await;
         let calls = AtomicUsize::new(0);
         let result: AgResult<()> = limiter
             .run(
@@ -339,9 +339,9 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert_eq!(limiter.available_permits(), 1);
         // A cancelled writer must not prevent future readers proceeding.
-        assert!(budget.0.requests.try_read().is_ok());
+        assert!(budget.0.retry_gate.try_read().is_ok());
         drop(held);
-        assert!(budget.0.requests.try_write().is_ok());
+        assert!(budget.0.retry_gate.try_write().is_ok());
         assert_eq!(budget.used_bytes(), 0);
     }
 
@@ -349,10 +349,10 @@ mod tests {
     async fn explicit_cancellation_removes_queued_retry_and_returns_admission() {
         let budget = WorkBudget::new(100);
         let limiter = RequestLimiter::new(1);
-        let held = budget.0.requests.clone().read_owned().await;
+        let held = budget.0.retry_gate.clone().read_owned().await;
         let cancellation = RequestCancellation::default();
-        let (entered, waiting) = tokio::sync::oneshot::channel();
-        let entered = std::sync::Mutex::new(Some(entered));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
         let (worker_budget, worker_limiter, worker_cancel) =
             (budget.clone(), limiter.clone(), cancellation.clone());
         let task = tokio::spawn(async move {
@@ -365,11 +365,11 @@ mod tests {
                     },
                     |context| {
                         let worker_budget = &worker_budget;
-                        let entered = &entered;
+                        let entered_tx = &entered_tx;
                         async move {
                             worker_budget
                                 .run_request(&context, |_| async {
-                                    entered.lock().unwrap().take().unwrap().send(()).unwrap();
+                                    entered_tx.lock().unwrap().take().unwrap().send(()).unwrap();
                                     Err::<(), _>(AgError::ResourceLimit("forced contention".into()))
                                 })
                                 .await
@@ -378,22 +378,22 @@ mod tests {
                 )
                 .await
         });
-        waiting.await.unwrap();
+        entered_rx.await.unwrap();
         cancellation.cancel();
         assert!(matches!(task.await.unwrap(), Err(AgError::Cancelled)));
         assert_eq!(limiter.available_permits(), 1);
-        assert!(budget.0.requests.try_read().is_ok());
+        assert!(budget.0.retry_gate.try_read().is_ok());
         drop(held);
-        assert!(budget.0.requests.try_write().is_ok());
+        assert!(budget.0.retry_gate.try_write().is_ok());
     }
 
     #[tokio::test]
     async fn cancelled_blocking_job_retains_memory_gate_until_actual_exit() {
         let budget = WorkBudget::new(100);
         let limiter = RequestLimiter::new(1);
-        let (entered, waiting) = tokio::sync::oneshot::channel();
-        let (release, released) = std::sync::mpsc::channel();
-        let signals = std::sync::Mutex::new(Some((entered, released)));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let signals = std::sync::Mutex::new(Some((entered_tx, release_rx)));
         let (worker_budget, worker_limiter) = (budget.clone(), limiter.clone());
         let task = tokio::spawn(async move {
             worker_limiter
@@ -408,13 +408,15 @@ mod tests {
                                 .run_request(&context, |_| async {
                                     let request = RequestContext::current()
                                         .unwrap()
-                                        .with_work(worker_budget.try_reserve(70)?);
-                                    let (entered, released) =
+                                        .with_work_reservation(worker_budget.try_reserve(70)?);
+                                    let (entered_tx, release_rx) =
                                         signals.lock().unwrap().take().unwrap();
                                     tokio::task::spawn_blocking(move || {
                                         RequestContext::run_blocking(Some(request), || {
-                                            entered.send(()).unwrap();
-                                            released.recv_timeout(Duration::from_secs(3)).unwrap();
+                                            entered_tx.send(()).unwrap();
+                                            release_rx
+                                                .recv_timeout(Duration::from_secs(3))
+                                                .unwrap();
                                             Ok(())
                                         })
                                     })
@@ -427,17 +429,17 @@ mod tests {
                 )
                 .await
         });
-        waiting.await.unwrap();
+        entered_rx.await.unwrap();
         task.abort();
         let _ = task.await;
         assert_eq!(budget.used_bytes(), 70);
         assert_eq!(limiter.available_permits(), 0);
-        assert!(budget.0.requests.try_write().is_err());
-        release.send(()).unwrap();
+        assert!(budget.0.retry_gate.try_write().is_err());
+        release_tx.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
             while budget.used_bytes() != 0
                 || limiter.available_permits() != 1
-                || budget.0.requests.try_write().is_err()
+                || budget.0.retry_gate.try_write().is_err()
             {
                 tokio::task::yield_now().await;
             }

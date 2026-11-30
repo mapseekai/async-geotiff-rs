@@ -4,9 +4,9 @@ mod fixtures;
 
 use async_geotiff::{
     bounds::Bbox,
-    resource::WorkBudget,
     style::TileStyle,
     tms::{TileCoord, TileMatrixSet},
+    work_budget::WorkBudget,
 };
 use fixtures::{coord, fixture_store, local_coord, world_fixture};
 use object_store::{memory::InMemory, path::Path as ObjectPath, ObjectStoreExt};
@@ -28,9 +28,9 @@ fn mosaic_style(selection: PixelSelection, style: &TileStyle) -> TileStyle {
 }
 
 use async_geotiff::mosaic::{AssetRef, Backend, MosaicSource, MosaicTiler, PixelSelection};
-struct Fixed(Vec<AssetRef>);
+struct FixedAssetSource(Vec<AssetRef>);
 #[async_trait::async_trait]
-impl MosaicSource for Fixed {
+impl MosaicSource for FixedAssetSource {
     async fn statistics_assets(&self) -> async_geotiff::error::AgResult<Vec<AssetRef>> {
         Ok(self.0.clone())
     }
@@ -38,7 +38,7 @@ impl MosaicSource for Fixed {
         Ok(self.0.clone())
     }
 }
-async fn mosaic_with_nodata(shift: f64, invalid_unselected: bool) -> MosaicTiler<Fixed> {
+async fn mosaic_with_nodata(shift: f64, invalid_unselected: bool) -> MosaicTiler<FixedAssetSource> {
     let store = Arc::new(InMemory::new());
     let mut assets = Vec::new();
     for (name, offset, samples) in [
@@ -66,7 +66,7 @@ async fn mosaic_with_nodata(shift: f64, invalid_unselected: bool) -> MosaicTiler
             bbox: Bbox::new(-180.0, -90.0, 0.0, 90.0),
         });
     }
-    MosaicTiler::builder(Fixed(assets))
+    MosaicTiler::builder(FixedAssetSource(assets))
         .backend(Backend::Store(store))
         .build()
 }
@@ -153,8 +153,8 @@ async fn raster_mosaic_short_circuit_failures_limits_and_selection_conflicts() {
         })
         .collect();
     let limiter = async_geotiff::request::RequestLimiter::new(1);
-    let budget = async_geotiff::resource::WorkBudget::new(64 * 1024 * 1024);
-    let mosaic = MosaicTiler::builder(Fixed(assets.clone()))
+    let budget = async_geotiff::work_budget::WorkBudget::new(64 * 1024 * 1024);
+    let mosaic = MosaicTiler::builder(FixedAssetSource(assets.clone()))
         .backend(Backend::Store(store.clone()))
         .request_limiter(limiter.clone())
         .work_budget(budget.clone())
@@ -187,7 +187,7 @@ async fn raster_mosaic_short_circuit_failures_limits_and_selection_conflicts() {
     assert!(budget.peak_bytes() <= budget.limit_bytes());
     drop(mosaic);
     assert_eq!(budget.used_bytes(), 0);
-    let capped = MosaicTiler::builder(Fixed(assets))
+    let capped = MosaicTiler::builder(FixedAssetSource(assets))
         .backend(Backend::Store(store))
         .config(async_geotiff::mosaic::MosaicConfig {
             max_assets_per_tile: 1,
@@ -237,7 +237,7 @@ async fn first_stops_before_unneeded_assets() {
                 bbox: Bbox::new(-180.0, -90.0, 0.0, 90.0),
             })
             .collect();
-        let mosaic = MosaicTiler::builder(Fixed(assets))
+        let mosaic = MosaicTiler::builder(FixedAssetSource(assets))
             .backend(Backend::Store(store.clone()))
             .build();
         let bytes = mosaic
@@ -267,7 +267,7 @@ async fn mosaic_distinguishes_uncovered_tiles_from_nodata() {
         )
         .await
         .unwrap();
-    let mosaic = MosaicTiler::builder(Fixed(vec![AssetRef {
+    let mosaic = MosaicTiler::builder(FixedAssetSource(vec![AssetRef {
         url: "nodata".into(),
         source_id: "nodata".into(),
         bbox: Bbox::new(-180.0, -90.0, 0.0, 90.0),
@@ -305,7 +305,7 @@ async fn first_propagates_failure_when_coverage_is_incomplete() {
             bbox: Bbox::new(-180.0, -90.0, 180.0, 90.0),
         })
         .collect();
-    let mosaic = MosaicTiler::builder(Fixed(assets))
+    let mosaic = MosaicTiler::builder(FixedAssetSource(assets))
         .backend(Backend::Store(store))
         .build();
     assert!(mosaic
@@ -326,7 +326,7 @@ async fn first_propagates_failure_when_coverage_is_incomplete() {
 #[tokio::test]
 async fn extrema_compare_selected_bands() {
     let mosaic = mosaic_with_nodata(0.0, false).await;
-    for (selection, expected_rgb, expected_grey) in [
+    for (selection, expected_rgb, expected_gray) in [
         (
             PixelSelection::Highest,
             [200, 30, 10, 255],
@@ -343,7 +343,7 @@ async fn extrema_compare_selected_bands() {
                 "version=3.0&type=rgb&bidx=2&bidx=3&bidx=1&rescale=0,255&rescale=0,255&rescale=0,255&method=linear&extensions=%5B%22https%3A%2F%2Fmapseekai.github.io%2Fraster-style%2Fextensions%2Fraster%2Ftile%2Fv1.0.0%2Fschema.json%22%5D&extension_fields=%7B%22raster%3Atile%22%3A%7B%22tilesize%22%3A64%7D%7D",
                 expected_rgb,
             ),
-            ("version=3.0&type=gray&bidx=2&rescale=0,255&method=linear&extensions=%5B%22https%3A%2F%2Fmapseekai.github.io%2Fraster-style%2Fextensions%2Fraster%2Ftile%2Fv1.0.0%2Fschema.json%22%5D&extension_fields=%7B%22raster%3Atile%22%3A%7B%22tilesize%22%3A64%7D%7D", expected_grey),
+            ("version=3.0&type=gray&bidx=2&rescale=0,255&method=linear&extensions=%5B%22https%3A%2F%2Fmapseekai.github.io%2Fraster-style%2Fextensions%2Fraster%2Ftile%2Fv1.0.0%2Fschema.json%22%5D&extension_fields=%7B%22raster%3Atile%22%3A%7B%22tilesize%22%3A64%7D%7D", expected_gray),
         ] {
             let output = mosaic
                 .tile(coord(), &mosaic_style(selection, &TileStyle::from_raster_query(query).unwrap()))
@@ -493,9 +493,9 @@ async fn multi_asset_mosaic_retries_whole_request_not_nested_stages() {
         error::AgResult,
         mosaic::{AssetRef, Backend, MosaicConfig, MosaicSource, MosaicTiler, PixelSelection},
     };
-    struct Sources;
+    struct PairAssetSource;
     #[async_trait::async_trait]
-    impl MosaicSource for Sources {
+    impl MosaicSource for PairAssetSource {
         async fn assets_for_tile(&self, _: TileCoord) -> AgResult<Vec<AssetRef>> {
             Ok(["a", "b"]
                 .into_iter()
@@ -508,7 +508,7 @@ async fn multi_asset_mosaic_retries_whole_request_not_nested_stages() {
         }
     }
     let budget = WorkBudget::new(64 * 1024 * 1024);
-    let mosaic = MosaicTiler::builder(Sources)
+    let mosaic = MosaicTiler::builder(PairAssetSource)
         .backend(Backend::Store(fixture_store().await))
         .work_budget(budget.clone())
         .config(MosaicConfig {

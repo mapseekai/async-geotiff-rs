@@ -9,7 +9,7 @@ use async_tiff::tags::PlanarConfiguration;
 use async_tiff::{Array, ImageFileDirectory, TypedArray};
 use ndarray::{s, Array2, Array3};
 
-const MIXED_TILE_DTYPES: &str = "stitch: mixed dtypes across tiles in one IFD";
+const MIXED_TILE_DTYPES_ERROR: &str = "stitch: mixed dtypes across tiles in one IFD";
 
 fn checked_window_end(offset: i64, len: u64, axis: &'static str) -> AgResult<i64> {
     let len = i64::try_from(len)
@@ -98,18 +98,18 @@ pub(crate) fn validate_window_shape(width: u64, height: u64) -> AgResult<()> {
 
 /// Marker for IFD dimensions that have not been checked by [`IfdInfo::validate`].
 #[derive(Clone, Copy, Debug)]
-pub enum UncheckedIfdInfo {}
+pub enum RawIfd {}
 
 /// Marker produced after checking that tile and image dimensions are nonzero.
 #[derive(Clone, Copy, Debug)]
-pub enum ValidatedIfdInfo {}
+pub enum ValidatedIfd {}
 
 /// Owned IFD layout needed for stitching without borrowing TIFF metadata.
 ///
 /// [`Self::validate`] checks tile and image dimensions. It does not validate
 /// decoded array shapes, band counts or subsequent edits to these public fields.
 #[derive(Clone, Copy, Debug)]
-pub struct IfdInfo<State = UncheckedIfdInfo> {
+pub struct IfdInfo<State = RawIfd> {
     /// Width of one internal tile in pixels.
     pub tile_width: u32,
     /// Height of one internal tile in pixels.
@@ -125,7 +125,7 @@ pub struct IfdInfo<State = UncheckedIfdInfo> {
     _state: PhantomData<State>,
 }
 
-impl From<&ImageFileDirectory> for IfdInfo<UncheckedIfdInfo> {
+impl From<&ImageFileDirectory> for IfdInfo<RawIfd> {
     fn from(ifd: &ImageFileDirectory) -> Self {
         Self {
             tile_width: ifd.tile_width().unwrap_or_else(|| ifd.image_width()),
@@ -139,7 +139,7 @@ impl From<&ImageFileDirectory> for IfdInfo<UncheckedIfdInfo> {
     }
 }
 
-impl IfdInfo<UncheckedIfdInfo> {
+impl IfdInfo<RawIfd> {
     /// Store the supplied tile dimensions, band layout and image dimensions
     /// without validating or clamping them. Call [`Self::validate`] before stitching.
     pub fn from_parts(
@@ -166,7 +166,7 @@ impl IfdInfo<UncheckedIfdInfo> {
     ///
     /// # Errors
     /// Returns [`AgError::Tiff`] if any tile or image dimension is zero.
-    pub fn validate(self) -> AgResult<IfdInfo<ValidatedIfdInfo>> {
+    pub fn validate(self) -> AgResult<IfdInfo<ValidatedIfd>> {
         if self.tile_width == 0 || self.tile_height == 0 {
             return Err(AgError::Tiff("IFD has zero tile dimensions".into()));
         }
@@ -243,7 +243,7 @@ pub fn stitch<A: Borrow<Array>>(
 pub fn stitch_with_info<A: Borrow<Array>>(
     arrays: &[A],
     coords: &[(usize, usize)],
-    info: &IfdInfo<ValidatedIfdInfo>,
+    info: &IfdInfo<ValidatedIfd>,
     col_off: i64,
     row_off: i64,
     width: u64,
@@ -273,7 +273,7 @@ pub fn stitch_with_info<A: Borrow<Array>>(
                 let tile_row = (*ty as i64) * th;
                 let typed: &[$t] = match arr.data() {
                     TypedArray::$variant(v) => v.as_slice(),
-                    _ => return Err(AgError::Tiff(MIXED_TILE_DTYPES.into())),
+                    _ => return Err(AgError::Tiff(MIXED_TILE_DTYPES_ERROR.into())),
                 };
                 let shape = arr.shape();
                 // Zero-copy view over the decoded tile's raw slice; `permuted_axes`
@@ -281,11 +281,12 @@ pub fn stitch_with_info<A: Borrow<Array>>(
                 // gone — only the final `assign` does a memcpy into `out`.
                 let typed_view = arrange_planar_view::<$t>(typed, shape, planar)?;
                 let s = typed_view.shape();
-                let (a_h, a_w) = (s[1] as i64, s[2] as i64);
+                let (arr_height, arr_width) = (s[1] as i64, s[2] as i64);
 
-                let Some(win) =
-                    tile_copy_window(tile_footprint(tile_col, tile_row, a_w, a_h), requested)
-                else {
+                let Some(win) = tile_copy_window(
+                    tile_footprint(tile_col, tile_row, arr_width, arr_height),
+                    requested,
+                ) else {
                     continue;
                 };
                 let band_take = bands.min(s[0]);
@@ -325,13 +326,13 @@ pub fn stitch_with_info<A: Borrow<Array>>(
 
 /// Owned `Array3<U>` from a typed slice via an element-wise mapping —
 /// used by the upcast-to-f32 fallback where allocation is unavoidable.
-fn upcast_owned<T, U: 'static + Copy>(
+fn upcast_to_planar<T, U: 'static + Copy>(
     src: &[T],
     shape: [usize; 3],
     planar: PlanarConfiguration,
-    f: impl Fn(&T) -> U,
+    convert: impl Fn(&T) -> U,
 ) -> AgResult<Array3<U>> {
-    let mapped: Vec<U> = src.iter().map(f).collect();
+    let mapped: Vec<U> = src.iter().map(convert).collect();
     let arr = Array3::from_shape_vec(shape, mapped)
         .map_err(|e| AgError::Tiff(format!("upcast shape: {e}")))?;
     match planar {
@@ -366,7 +367,7 @@ fn arrange_planar_view<'a, T: 'static>(
 fn stitch_upcast_to_f32<A: Borrow<Array>>(
     arrays: &[A],
     coords: &[(usize, usize)],
-    info: &IfdInfo<ValidatedIfdInfo>,
+    info: &IfdInfo<ValidatedIfd>,
     requested: RequestedWindow,
     output_shape: (usize, usize, usize),
 ) -> AgResult<PixelData> {
@@ -381,18 +382,20 @@ fn stitch_upcast_to_f32<A: Borrow<Array>>(
         let tile_row = (*ty as i64) * th;
         let shape = arr.shape();
         let typed_f32: Array3<f32> = match arr.data() {
-            TypedArray::Int8(v) => upcast_owned(v, shape, planar, |&x| x as f32)?,
-            TypedArray::Int64(v) => upcast_owned(v, shape, planar, |&x| x as f32)?,
-            TypedArray::UInt64(v) => upcast_owned(v, shape, planar, |&x| x as f32)?,
+            TypedArray::Int8(v) => upcast_to_planar(v, shape, planar, |&x| x as f32)?,
+            TypedArray::Int64(v) => upcast_to_planar(v, shape, planar, |&x| x as f32)?,
+            TypedArray::UInt64(v) => upcast_to_planar(v, shape, planar, |&x| x as f32)?,
             TypedArray::Bool(v) => {
-                upcast_owned(v, shape, planar, |&x| if x { 1.0f32 } else { 0.0 })?
+                upcast_to_planar(v, shape, planar, |&x| if x { 1.0f32 } else { 0.0 })?
             }
-            _ => return Err(AgError::Tiff(MIXED_TILE_DTYPES.into())),
+            _ => return Err(AgError::Tiff(MIXED_TILE_DTYPES_ERROR.into())),
         };
         let s = typed_f32.shape();
-        let (a_h, a_w) = (s[1] as i64, s[2] as i64);
-        let Some(win) = tile_copy_window(tile_footprint(tile_col, tile_row, a_w, a_h), requested)
-        else {
+        let (arr_height, arr_width) = (s[1] as i64, s[2] as i64);
+        let Some(win) = tile_copy_window(
+            tile_footprint(tile_col, tile_row, arr_width, arr_height),
+            requested,
+        ) else {
             continue;
         };
         let band_take = bands.min(s[0]);
@@ -442,7 +445,7 @@ pub fn stitch_mask<A: Borrow<Array>>(
 pub fn stitch_mask_with_info<A: Borrow<Array>>(
     arrays: &[A],
     coords: &[(usize, usize)],
-    info: &IfdInfo<ValidatedIfdInfo>,
+    info: &IfdInfo<ValidatedIfd>,
     col_off: i64,
     row_off: i64,
     width: u64,
@@ -460,7 +463,7 @@ pub fn stitch_mask_with_info<A: Borrow<Array>>(
         let tile_col = (*tx as i64) * tw;
         let tile_row = (*ty as i64) * th;
         let shape = arr.shape();
-        let (a_h, a_w, stride) = match info.planar {
+        let (arr_height, arr_width, stride) = match info.planar {
             PlanarConfiguration::Planar => (shape[1], shape[2], 1),
             PlanarConfiguration::Chunky => (shape[0], shape[1], shape[2]),
             _ => {
@@ -471,7 +474,7 @@ pub fn stitch_mask_with_info<A: Borrow<Array>>(
         };
 
         let Some(win) = tile_copy_window(
-            tile_footprint(tile_col, tile_row, a_w as i64, a_h as i64),
+            tile_footprint(tile_col, tile_row, arr_width as i64, arr_height as i64),
             requested,
         ) else {
             continue;
@@ -479,7 +482,7 @@ pub fn stitch_mask_with_info<A: Borrow<Array>>(
 
         macro_rules! fill {
             ($values:expr, $predicate:expr) => {
-                fill_mask_window(&mut out, $values, a_w, stride, win, $predicate)
+                fill_mask_window(&mut out, $values, arr_width, stride, win, $predicate)
             };
         }
         match arr.data() {
@@ -511,7 +514,7 @@ fn fill_mask_window<T, F: Fn(&T) -> bool>(
     src_width: usize,
     stride: usize,
     win: TileCopyWindow,
-    pred: F,
+    predicate: F,
 ) {
     let rows = win.src_r1 - win.src_r0;
     let cols = win.src_c1 - win.src_c0;
@@ -539,13 +542,13 @@ fn fill_mask_window<T, F: Fn(&T) -> bool>(
         };
         if let Some(src_row) = src_row {
             for (dst_cell, src_cell) in dst_row.iter_mut().zip(src_row.iter().step_by(stride)) {
-                *dst_cell = pred(src_cell);
+                *dst_cell = predicate(src_cell);
             }
         } else {
             for (col, dst_cell) in dst_row.iter_mut().enumerate() {
                 *dst_cell = src
                     .get(src_start + col * stride)
-                    .map(&pred)
+                    .map(&predicate)
                     .unwrap_or(false);
             }
         }
@@ -571,7 +574,14 @@ mod tests {
         validate_window_shape, TileCopyWindow,
     };
 
-    fn pure(tw: i64, th: i64, col: i64, row: i64, w: u64, h: u64) -> ((i64, i64), (i64, i64)) {
+    fn expected_tile_range(
+        tw: i64,
+        th: i64,
+        col: i64,
+        row: i64,
+        w: u64,
+        h: u64,
+    ) -> ((i64, i64), (i64, i64)) {
         let ce = col + w as i64;
         let re = row + h as i64;
         (
@@ -582,13 +592,13 @@ mod tests {
 
     #[test]
     fn one_tile_window_yields_one_tile() {
-        let r = pure(256, 256, 10, 10, 50, 50);
+        let r = expected_tile_range(256, 256, 10, 10, 50, 50);
         assert_eq!(r, ((0, 0), (0, 0)));
     }
 
     #[test]
     fn straddling_window_spans_multiple_tiles() {
-        let r = pure(256, 256, 200, 200, 200, 200);
+        let r = expected_tile_range(256, 256, 200, 200, 200, 200);
         assert_eq!(r, ((0, 1), (0, 1)));
     }
 

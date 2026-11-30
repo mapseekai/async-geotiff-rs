@@ -11,10 +11,10 @@ use async_geotiff::mosaic::{AssetRef, MosaicSource, MosaicTiler};
 use async_geotiff::style::TileStyle;
 use async_geotiff::tms::{TileCoord, TileMatrixSet};
 
-struct UrlList(Vec<AssetRef>);
+struct AssetList(Vec<AssetRef>);
 
 #[async_trait::async_trait]
-impl MosaicSource for UrlList {
+impl MosaicSource for AssetList {
     async fn assets_for_tile(&self, _coord: TileCoord) -> AgResult<Vec<AssetRef>> {
         // Real code would filter by tile bbox intersection here.
         Ok(self.0.clone())
@@ -23,7 +23,7 @@ impl MosaicSource for UrlList {
 
 #[tokio::main]
 async fn main() -> AgResult<()> {
-    let source = UrlList(vec![AssetRef {
+    let source = AssetList(vec![AssetRef {
         url: "https://example.com/scene_a.tif".into(),
         source_id: "https://example.com/scene_a.tif".into(),
         bbox: Bbox::new(-10.0, -10.0, 10.0, 10.0),

@@ -136,8 +136,8 @@ name = "render_pipeline"
 path = "tests/render/pipeline.rs"
 
 [[test]]
-name = "style_params"
-path = "tests/style/params.rs"
+name = "style_tile_style"
+path = "tests/style/tile_style.rs"
 
 [[test]]
 name = "style_statistics"

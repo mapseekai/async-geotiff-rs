@@ -35,14 +35,14 @@ impl Histogram {
     /// Counts may sum beyond `u64::MAX`; accumulation uses `u128` and only
     /// the interpolation converts to f64. The 100th percentile is the upper
     /// edge of the last nonempty bin, excluding any trailing zero-count bins.
-    pub fn quantile(&self, p: f64) -> f64 {
+    pub fn quantile(&self, percentile: f64) -> f64 {
         let total: u128 = self.counts.iter().map(|&count| u128::from(count)).sum();
         if total == 0 || self.max <= self.min || self.counts.is_empty() {
             return self.min;
         }
-        let target = (p / 100.0) * total as f64;
+        let target = (percentile / 100.0) * total as f64;
         let bin_w = (self.max - self.min) / self.counts.len() as f64;
-        if p == 100.0 {
+        if percentile == 100.0 {
             // Distinct integer totals can round to the same f64 near u64::MAX.
             // Locate the endpoint without losing a small final nonempty bin.
             return self
@@ -51,19 +51,19 @@ impl Histogram {
                 .rposition(|&count| count != 0)
                 .map_or(self.min, |i| self.min + (i + 1) as f64 * bin_w);
         }
-        let mut cum = 0u128;
+        let mut cumulative_count = 0u128;
         for (i, &c) in self.counts.iter().enumerate() {
-            let next = cum + u128::from(c);
+            let next = cumulative_count + u128::from(c);
             if (next as f64) >= target {
                 // Fraction into this bin.
                 let into = if c == 0 {
                     0.0
                 } else {
-                    (target - cum as f64) / c as f64
+                    (target - cumulative_count as f64) / c as f64
                 };
                 return self.min + (i as f64 + into) * bin_w;
             }
-            cum = next;
+            cumulative_count = next;
         }
         self.max
     }
@@ -71,7 +71,7 @@ impl Histogram {
 
 /// Summary of one band's valid raw samples, or values inferred from its metadata.
 #[derive(Debug, Clone)]
-pub struct BandStat {
+pub struct BandStats {
     /// Minimum sample or metadata minimum; an empty computed band uses `0.0`.
     pub min: f64,
     /// Maximum sample or metadata maximum; an empty computed band uses `1.0`.
@@ -81,7 +81,7 @@ pub struct BandStat {
     /// Population standard deviation, or a metadata fallback estimate.
     pub stddev: f64,
     /// Sample distribution used for approximate percentile interpolation.
-    pub hist: Histogram,
+    pub histogram: Histogram,
 }
 
 /// Per-band statistics together with their shared provenance.
@@ -90,7 +90,7 @@ pub struct DatasetStats {
     /// Band order of the producing operation: embedded metadata follows native
     /// TIFF sample order; sampled statistics follow the decoded image bands,
     /// which may omit Alpha promoted to a validity mask.
-    pub bands: Vec<BandStat>,
+    pub bands: Vec<BandStats>,
     /// Whether the values were computed exactly, read from metadata or estimated.
     pub provenance: Provenance,
 }
@@ -100,13 +100,13 @@ pub struct DatasetStats {
 /// clamped to at least one bin. An empty band has min/max `0.0`/`1.0`, zero
 /// mean and deviation, and zero bin counts.
 pub fn band_stats_from_f64(
-    arr: &Array3<f64>,
+    samples: &Array3<f64>,
     nodata: Option<f64>,
-    hist_bins: usize,
-) -> Vec<BandStat> {
-    let bins = hist_bins.max(1);
+    bin_count: usize,
+) -> Vec<BandStats> {
+    let bins = bin_count.max(1);
     // A sample counts toward stats only if finite and not nodata.
-    let valid = |v: f64| {
+    let is_valid = |v: f64| {
         if !v.is_finite() {
             return false;
         }
@@ -115,16 +115,16 @@ pub fn band_stats_from_f64(
             None => true,
         }
     };
-    let mut out = Vec::with_capacity(arr.shape()[0]);
-    for b in 0..arr.shape()[0] {
-        let band = arr.index_axis(Axis(0), b);
+    let mut out = Vec::with_capacity(samples.shape()[0]);
+    for b in 0..samples.shape()[0] {
+        let band = samples.index_axis(Axis(0), b);
         let mut min = f64::INFINITY;
         let mut max = f64::NEG_INFINITY;
         let mut mean = 0.0_f64;
         let mut m2 = 0.0_f64;
         let mut count = 0_u64;
         for &v in band.iter() {
-            if !valid(v) {
+            if !is_valid(v) {
                 continue;
             }
             min = min.min(v);
@@ -135,12 +135,12 @@ pub fn band_stats_from_f64(
             m2 += delta * (v - mean);
         }
         if count == 0 {
-            out.push(BandStat {
+            out.push(BandStats {
                 min: 0.0,
                 max: 1.0,
                 mean: 0.0,
                 stddev: 0.0,
-                hist: Histogram {
+                histogram: Histogram {
                     min: 0.0,
                     max: 1.0,
                     counts: vec![0; bins],
@@ -153,7 +153,7 @@ pub fn band_stats_from_f64(
         let mut counts = vec![0u64; bins];
         let span = (max - min).max(1e-12);
         for &v in band.iter() {
-            if !valid(v) {
+            if !is_valid(v) {
                 continue;
             }
             let mut idx = (((v - min) / span) * bins as f64) as usize;
@@ -162,12 +162,12 @@ pub fn band_stats_from_f64(
             }
             counts[idx] += 1;
         }
-        out.push(BandStat {
+        out.push(BandStats {
             min,
             max,
             mean,
             stddev,
-            hist: Histogram { min, max, counts },
+            histogram: Histogram { min, max, counts },
         });
     }
     out
@@ -182,11 +182,11 @@ pub fn band_stats_from_f64(
 /// successfully parsed values.
 pub fn parse_embedded_stats(
     gdal_metadata: Option<&str>,
-    smin: Option<&[u16]>,
-    smax: Option<&[u16]>,
-    bands: usize,
+    min_sample_values: Option<&[u16]>,
+    max_sample_values: Option<&[u16]>,
+    band_count: usize,
 ) -> Option<DatasetStats> {
-    fn items(xml: &str) -> Vec<(String, usize, String)> {
+    fn parse_xml_items(xml: &str) -> Vec<(String, usize, String)> {
         use quick_xml::events::Event;
 
         let mut reader = quick_xml::Reader::from_str(xml);
@@ -229,7 +229,7 @@ pub fn parse_embedded_stats(
         out
     }
 
-    let parsed = gdal_metadata.map(items).unwrap_or_default();
+    let parsed = gdal_metadata.map(parse_xml_items).unwrap_or_default();
     let get = |name: &str, b: usize| -> Option<f64> {
         parsed
             .iter()
@@ -237,17 +237,17 @@ pub fn parse_embedded_stats(
             .and_then(|(_, _, v)| v.parse::<f64>().ok())
     };
 
-    let mut out = Vec::with_capacity(bands);
-    for b in 0..bands {
+    let mut out = Vec::with_capacity(band_count);
+    for b in 0..band_count {
         let min = get("STATISTICS_MINIMUM", b)
-            .or_else(|| smin.and_then(|s| s.get(b)).map(|&x| x as f64))?;
+            .or_else(|| min_sample_values.and_then(|s| s.get(b)).map(|&x| x as f64))?;
         let max = get("STATISTICS_MAXIMUM", b)
-            .or_else(|| smax.and_then(|s| s.get(b)).map(|&x| x as f64))?;
+            .or_else(|| max_sample_values.and_then(|s| s.get(b)).map(|&x| x as f64))?;
         let mean = get("STATISTICS_MEAN", b).unwrap_or((min + max) / 2.0);
         let stddev = get("STATISTICS_STDDEV", b).unwrap_or((max - min) / 4.0);
-        let hist = {
-            let hmin = get("STATISTICS_HISTOMIN", b).unwrap_or(min);
-            let hmax = get("STATISTICS_HISTOMAX", b).unwrap_or(max);
+        let histogram = {
+            let hist_min = get("STATISTICS_HISTOMIN", b).unwrap_or(min);
+            let hist_max = get("STATISTICS_HISTOMAX", b).unwrap_or(max);
             let counts: Vec<u64> = parsed
                 .iter()
                 .find(|(n, s, _)| n == "STATISTICS_HISTOBINS" && *s == b)
@@ -260,17 +260,17 @@ pub fn parse_embedded_stats(
                 .filter(|c: &Vec<u64>| !c.is_empty())
                 .unwrap_or_else(|| vec![1]);
             Histogram {
-                min: hmin,
-                max: hmax,
+                min: hist_min,
+                max: hist_max,
                 counts,
             }
         };
-        out.push(BandStat {
+        out.push(BandStats {
             min,
             max,
             mean,
             stddev,
-            hist,
+            histogram,
         });
     }
     Some(DatasetStats {
@@ -284,8 +284,8 @@ const HIST_BINS: usize = 256;
 /// Statistics over the same valid samples carried by an image.
 pub(crate) fn band_stats_from_image(
     image: &crate::pixel::ImageData,
-    hist_bins: usize,
-) -> Vec<BandStat> {
+    bin_count: usize,
+) -> Vec<BandStats> {
     let mut arr = image.pixels.as_f64();
     if let Some(mask) = &image.mask {
         for mut band in arr.to_mut().axis_iter_mut(Axis(0)) {
@@ -298,7 +298,7 @@ pub(crate) fn band_stats_from_image(
                 });
         }
     }
-    band_stats_from_f64(&arr, image.nodata, hist_bins)
+    band_stats_from_f64(&arr, image.nodata, bin_count)
 }
 
 /// Read embedded `STATISTICS_*` tags or estimate statistics from the smallest
@@ -329,11 +329,11 @@ pub async fn load_dataset_stats(reader: &CogReader) -> AgResult<Option<DatasetSt
     }
 
     // 2) Estimated path: read the highest overview in full.
-    let top = reader.level_count().saturating_sub(1);
-    if top == 0 {
+    let coarsest_level = reader.level_count().saturating_sub(1);
+    if coarsest_level == 0 {
         return Ok(None);
     }
-    let (w, h) = reader.level_dimensions(top)?;
+    let (w, h) = reader.level_dimensions(coarsest_level)?;
     // Estimated path must stay a small read (spec: ≈ top overview only).
     // If the only/highest overview is unexpectedly large, skip rather than
     // spike memory; caller falls back to stretch::fallback_rescale.
@@ -341,15 +341,17 @@ pub async fn load_dataset_stats(reader: &CogReader) -> AgResult<Option<DatasetSt
     if w as u64 * h as u64 > MAX_OVERVIEW_PIXELS {
         return Ok(None);
     }
-    let bands = u64::from(reader.data_ifd(top)?.samples_per_pixel());
-    let estimate = u64::from(w)
+    let band_count = u64::from(reader.data_ifd(coarsest_level)?.samples_per_pixel());
+    let estimated_bytes = u64::from(w)
         .checked_mul(u64::from(h))
-        .and_then(|n| n.checked_mul(bands.saturating_mul(16).saturating_add(2)))
+        .and_then(|n| n.checked_mul(band_count.saturating_mul(16).saturating_add(2)))
         .ok_or_else(|| {
             crate::error::AgError::ResourceLimit("statistics work estimate overflow".into())
         })?;
-    let work = reader.work_budget().try_reserve(estimate)?;
-    let img = reader.read_window(top, 0, 0, w as u64, h as u64).await?;
+    let work = reader.work_budget().try_reserve(estimated_bytes)?;
+    let img = reader
+        .read_window(coarsest_level, 0, 0, w as u64, h as u64)
+        .await?;
     let permit = reader.cpu_limiter().acquire().await?;
     let request = crate::request::RequestContext::current();
     let stats = tokio::task::spawn_blocking(move || {
@@ -413,9 +415,9 @@ mod tests {
 <Item name="STATISTICS_HISTOBINS" sample="0">18446744073709551615,1</Item>
 </GDALMetadata>"#;
         let stats = parse_embedded_stats(Some(xml), None, None, 1).unwrap();
-        assert_eq!(stats.bands[0].hist.counts, vec![u64::MAX, 1]);
-        assert!((stats.bands[0].hist.quantile(50.0) - 0.25).abs() < 1e-9);
-        assert_eq!(stats.bands[0].hist.quantile(100.0), 1.0);
+        assert_eq!(stats.bands[0].histogram.counts, vec![u64::MAX, 1]);
+        assert!((stats.bands[0].histogram.quantile(50.0) - 0.25).abs() < 1e-9);
+        assert_eq!(stats.bands[0].histogram.quantile(100.0), 1.0);
     }
 
     #[test]
@@ -459,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn kernel_basic_stats_and_nodata_exclusion() {
+    fn band_stats_from_f64_excludes_nodata() {
         use ndarray::Array3;
         // 1 band, 1x4: values 0(nodata), 2, 4, 6 → over {2,4,6}.
         let arr = Array3::from_shape_vec((1, 1, 4), vec![0.0, 2.0, 4.0, 6.0]).unwrap();
@@ -473,7 +475,7 @@ mod tests {
     }
 
     #[test]
-    fn kernel_all_nodata_is_safe() {
+    fn band_stats_from_f64_handles_all_nodata() {
         use ndarray::Array3;
         let arr = Array3::from_shape_vec((1, 1, 2), vec![0.0, 0.0]).unwrap();
         let s = band_stats_from_f64(&arr, Some(0.0), 4);
@@ -486,7 +488,7 @@ mod tests {
         let arr = Array3::from_shape_vec((1, 1, 4), vec![10.0, 20.0, 30.0, f64::NAN]).unwrap();
         let s = band_stats_from_f64(&arr, Some(f64::NAN), 4);
         assert_eq!((s[0].min, s[0].max, s[0].mean), (10.0, 30.0, 20.0));
-        assert_eq!(s[0].hist.counts.iter().sum::<u64>(), 3);
+        assert_eq!(s[0].histogram.counts.iter().sum::<u64>(), 3);
     }
 
     #[test]
@@ -506,7 +508,7 @@ mod tests {
             (stats[0].min, stats[0].max, stats[0].mean),
             (10.0, 20.0, 15.0)
         );
-        assert_eq!(stats[0].hist.counts.iter().sum::<u64>(), 2);
+        assert_eq!(stats[0].histogram.counts.iter().sum::<u64>(), 2);
     }
 
     #[test]
@@ -522,7 +524,7 @@ mod tests {
         };
         let stats = band_stats_from_image(&image, 4);
         assert_eq!((stats[0].min, stats[0].max, stats[0].mean), (1.0, 5.0, 3.0));
-        assert_eq!(stats[0].hist.counts.iter().sum::<u64>(), 3);
+        assert_eq!(stats[0].histogram.counts.iter().sum::<u64>(), 3);
         assert_eq!(image.pixels.as_f64()[[0, 1, 0]], 9999.0);
     }
 

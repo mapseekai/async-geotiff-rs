@@ -1,18 +1,18 @@
 //! Multi-source pixel-level mosaics with bounded asset discovery and reduction.
 
+pub(crate) mod http_policy;
 pub(crate) mod mosaicjson;
 pub(crate) mod quadkey;
 mod reader_pool;
 pub(crate) mod selection;
 pub(crate) mod source;
-mod ssrf;
 #[cfg(feature = "stac")]
 pub(crate) mod stac;
 
+pub use http_policy::HttpAccessPolicy;
 pub use mosaicjson::{MosaicDataType, MosaicJson, MosaicJsonSource};
 pub use selection::PixelSelection;
 pub use source::{AssetRef, DiscoveredAssets, DiscoveryOptions, MosaicSource};
-pub use ssrf::HttpAccessPolicy;
 #[cfg(feature = "stac")]
 pub use stac::StacSource;
 
@@ -28,11 +28,11 @@ use crate::request::{
     RequestContext, RequestLimiter, RequestOptions, DEFAULT_MAX_IN_FLIGHT_REQUESTS,
     DEFAULT_REQUEST_TIMEOUT,
 };
-use crate::resource::WorkBudget;
-use crate::style::params::compile_cached;
+use crate::style::tile_style::compile_cached;
 use crate::style::TileStyle;
 use crate::tiler::Tiler;
 use crate::tms::TileCoord;
+use crate::work_budget::WorkBudget;
 
 pub use reader_pool::Backend;
 
@@ -80,8 +80,8 @@ impl Default for MosaicConfig {
 pub struct MosaicTiler<S: MosaicSource> {
     source: S,
     pool: ReaderPool,
-    cfg: MosaicConfig,
-    requests: RequestLimiter,
+    config: MosaicConfig,
+    request_limiter: RequestLimiter,
     work_budget: WorkBudget,
 }
 
@@ -99,18 +99,18 @@ pub struct MosaicTiler<S: MosaicSource> {
 /// ```
 pub struct MosaicTilerBuilder<S: MosaicSource> {
     source: S,
-    cfg: MosaicConfig,
+    config: MosaicConfig,
     block_cache: Option<Arc<BlockCache>>,
     backend: Backend,
     http_policy: Option<HttpAccessPolicy>,
-    requests: Option<RequestLimiter>,
+    request_limiter: Option<RequestLimiter>,
     work_budget: WorkBudget,
 }
 
 impl<S: MosaicSource> MosaicTilerBuilder<S> {
     /// Explicit tuning parameters (chunk size, reader-pool capacity).
-    pub fn config(mut self, cfg: MosaicConfig) -> Self {
-        self.cfg = cfg;
+    pub fn config(mut self, config: MosaicConfig) -> Self {
+        self.config = config;
         self
     }
 
@@ -118,7 +118,7 @@ impl<S: MosaicSource> MosaicTilerBuilder<S> {
     ///
     /// Pass the same cache to other readers to share its capacity for resident
     /// decoded blocks. Use [`BlockCache::stats`] to monitor the cache.
-    /// Active work uses a separate [`crate::resource::WorkBudget`].
+    /// Active work uses a separate [`crate::work_budget::WorkBudget`].
     pub fn block_cache(mut self, block_cache: Arc<BlockCache>) -> Self {
         self.block_cache = Some(block_cache);
         self
@@ -145,8 +145,8 @@ impl<S: MosaicSource> MosaicTilerBuilder<S> {
     }
 
     /// Share request admission with other tilers, overriding the config's count.
-    pub fn request_limiter(mut self, requests: RequestLimiter) -> Self {
-        self.requests = Some(requests);
+    pub fn request_limiter(mut self, request_limiter: RequestLimiter) -> Self {
+        self.request_limiter = Some(request_limiter);
         self
     }
 
@@ -158,7 +158,7 @@ impl<S: MosaicSource> MosaicTilerBuilder<S> {
 
     /// Construct the tiler and its shared reader pool without opening any assets.
     pub fn build(self) -> MosaicTiler<S> {
-        let mut pool = ReaderPool::builder(self.cfg.reader_capacity)
+        let mut pool = ReaderPool::builder(self.config.reader_capacity)
             .backend(self.backend)
             .work_budget(self.work_budget.clone());
         if let Some(block_cache) = self.block_cache {
@@ -170,12 +170,12 @@ impl<S: MosaicSource> MosaicTilerBuilder<S> {
         MosaicTiler {
             pool: pool.build(),
             source: self.source,
-            cfg: self.cfg,
-            requests: self.requests.unwrap_or_else(|| {
-                if self.cfg.max_in_flight_requests == DEFAULT_MAX_IN_FLIGHT_REQUESTS {
+            config: self.config,
+            request_limiter: self.request_limiter.unwrap_or_else(|| {
+                if self.config.max_in_flight_requests == DEFAULT_MAX_IN_FLIGHT_REQUESTS {
                     RequestLimiter::default()
                 } else {
-                    RequestLimiter::new(self.cfg.max_in_flight_requests)
+                    RequestLimiter::new(self.config.max_in_flight_requests)
                 }
             }),
             work_budget: self.work_budget,
@@ -191,8 +191,8 @@ impl<S: MosaicSource> MosaicTiler<S> {
 
     /// Replace request admission while preserving reader, cache and CPU budgets.
     /// Existing requests retain their original admission until their work ends.
-    pub fn with_request_limiter(mut self, requests: RequestLimiter) -> Self {
-        self.requests = requests;
+    pub fn with_request_limiter(mut self, request_limiter: RequestLimiter) -> Self {
+        self.request_limiter = request_limiter;
         self
     }
 
@@ -200,11 +200,11 @@ impl<S: MosaicSource> MosaicTiler<S> {
     pub fn builder(source: S) -> MosaicTilerBuilder<S> {
         MosaicTilerBuilder {
             source,
-            cfg: MosaicConfig::default(),
+            config: MosaicConfig::default(),
             block_cache: None,
             backend: Backend::Http,
             http_policy: None,
-            requests: None,
+            request_limiter: None,
             work_budget: WorkBudget::global(),
         }
     }
@@ -277,7 +277,7 @@ impl<S: MosaicSource> MosaicTiler<S> {
     }
 
     /// Explicitly open a new asset snapshot on its next use.
-    pub async fn invalidate_source(&self, key: &str, source_id: &str) {
+    pub async fn invalidate_asset(&self, key: &str, source_id: &str) {
         self.pool.invalidate(key, source_id).await;
     }
 
@@ -298,8 +298,8 @@ impl<S: MosaicSource> MosaicTiler<S> {
         style: &TileStyle,
         options: &RequestOptions,
     ) -> AgResult<Option<Bytes>> {
-        self.requests
-            .run(self.cfg.request_timeout, options, |context| async move {
+        self.request_limiter
+            .run(self.config.request_timeout, options, |context| async move {
                 self.work_budget
                     .run_request(&context, |attempt| async move {
                         self.tile_in_request(coord, style, &attempt).await
@@ -323,17 +323,17 @@ impl<S: MosaicSource> MosaicTiler<S> {
             )
         })?;
         let selection = mosaic.selection();
-        let raster_rank = mosaic.rank;
+        let raster_rank = mosaic.rank_channel_index;
         let mut context = context.clone();
         context.check()?;
         let compiled = compile_cached(style).await?;
-        if self.cfg.chunk_size == 0 {
+        if self.config.chunk_size == 0 {
             return Err(AgError::Mosaic("chunk_size must be non-zero".into()));
         }
         style.raster.statistics.check_scope(true)?;
-        let statistical = style.raster.stretch.needs_statistics();
+        let needs_statistics = style.raster.stretch.needs_statistics();
         let discovery_options = DiscoveryOptions {
-            max_assets: self.cfg.max_assets_per_tile,
+            max_assets: self.config.max_assets_per_tile,
             work_budget: self.work_budget.clone(),
             cpu_limiter: self.pool.cpu_limiter(),
             ..DiscoveryOptions::default()
@@ -349,23 +349,23 @@ impl<S: MosaicSource> MosaicTiler<S> {
         }
         // Cap fan-out: a low-zoom prefix match can return a huge asset set;
         // opening/warping all of them per tile is a fetch-amplification DoS.
-        let cap = self.cfg.max_assets_per_tile;
-        if cap > 0 && assets.len() > cap {
+        let max_assets = self.config.max_assets_per_tile;
+        if max_assets > 0 && assets.len() > max_assets {
             return Err(AgError::Mosaic(format!(
-                "tile matches {} assets, exceeding limit {cap}",
+                "tile matches {} assets, exceeding limit {max_assets}",
                 assets.len()
             )));
         }
         let mut reducer: Option<Reducer<NonEmptyReducer>> = None;
-        let raster = if statistical {
+        let raster = if needs_statistics {
             let discovered_statistics = self
                 .source
                 .statistics_assets_with_options(&discovery_options)
                 .await?;
             let statistics_assets = &discovered_statistics.assets;
-            if cap > 0 && statistics_assets.len() > cap {
+            if max_assets > 0 && statistics_assets.len() > max_assets {
                 return Err(AgError::Mosaic(format!(
-                    "statistics binds {} assets, exceeding limit {cap}",
+                    "statistics binds {} assets, exceeding limit {max_assets}",
                     statistics_assets.len()
                 )));
             }
@@ -392,22 +392,22 @@ impl<S: MosaicSource> MosaicTiler<S> {
         let chunk_size = if selection == PixelSelection::First {
             1
         } else {
-            self.cfg.chunk_size
+            self.config.chunk_size
         };
         for chunk in assets.chunks(chunk_size) {
             context.check()?;
-            let futs = chunk.iter().map(|a| {
+            let asset_futures = chunk.iter().map(|asset| {
                 let context = &context;
                 async move {
                     context.check()?;
-                    let reader = self.pool.get_or_open(&a.url, &a.source_id).await?;
+                    let reader = self.pool.get_or_open(&asset.url, &asset.source_id).await?;
                     context.check()?;
                     let bands = u64::from(reader.data_ifd(0)?.samples_per_pixel())
                         .max(style.raster.mosaic_band_count() as u64);
                     // Warped image plus its temporary F64 reducer input.
                     // Streaming reducers release this after the chunk is fed;
                     // Median retains its samples until finish.
-                    let bytes = u64::from(style.tilesize)
+                    let asset_work_bytes = u64::from(style.tilesize)
                         .checked_pow(2)
                         .and_then(|pixels| {
                             bands
@@ -418,51 +418,55 @@ impl<S: MosaicSource> MosaicTiler<S> {
                         .ok_or_else(|| {
                             AgError::ResourceLimit("mosaic working-set estimate overflow".into())
                         })?;
-                    let reservation = self.work_budget.try_reserve(bytes)?;
-                    let child = context.with_work(reservation.clone());
+                    let reservation = self.work_budget.try_reserve(asset_work_bytes)?;
+                    let asset_context = context.with_work_reservation(reservation.clone());
                     let tiler = Tiler::new(reader);
-                    let img = tiler.warp_tile_in_request(coord, style, &child).await?;
+                    let img = tiler
+                        .warp_tile_in_request(coord, style, &asset_context)
+                        .await?;
                     Ok::<_, AgError>((img, reservation))
                 }
             });
-            let results = futures::future::try_join_all(futs).await?;
+            let results = futures::future::try_join_all(asset_futures).await?;
 
             // Propagate failures: partial output is not a successful tile.
-            let mut imgs: Vec<Arc<ImageData>> = Vec::with_capacity(chunk.len());
+            let mut images: Vec<Arc<ImageData>> = Vec::with_capacity(chunk.len());
             let mut chunk_work = Vec::with_capacity(chunk.len());
             context.check()?;
-            for (image, reservation) in results {
-                if let Some(img) = image {
-                    if reducer.is_none() && imgs.is_empty() {
+            for (maybe_image, reservation) in results {
+                if let Some(image) = maybe_image {
+                    if reducer.is_none() && images.is_empty() {
                         // One accumulator/final-render allowance for the entire mosaic.
-                        let bytes = (img.pixels.bands() as u64)
+                        let accumulator_bytes = (image.pixels.bands() as u64)
                             .checked_mul(64)
                             .and_then(|n| n.checked_add(48))
-                            .and_then(|n| n.checked_mul(img.pixels.width() as u64))
-                            .and_then(|n| n.checked_mul(img.pixels.height() as u64))
+                            .and_then(|n| n.checked_mul(image.pixels.width() as u64))
+                            .and_then(|n| n.checked_mul(image.pixels.height() as u64))
                             .ok_or_else(|| {
                                 AgError::ResourceLimit(
                                     "mosaic accumulator estimate overflow".into(),
                                 )
                             })?;
-                        context = context.with_work(self.work_budget.try_reserve(bytes)?);
+                        context = context.with_work_reservation(
+                            self.work_budget.try_reserve(accumulator_bytes)?,
+                        );
                     }
                     if selection == PixelSelection::Median {
-                        context = context.with_work(reservation);
+                        context = context.with_work_reservation(reservation);
                         retained_bytes = median_retained_bytes(
                             retained_bytes,
-                            img.pixels.bands(),
-                            img.pixels.height(),
-                            img.pixels.width(),
+                            image.pixels.bands(),
+                            image.pixels.height(),
+                            image.pixels.width(),
                         )?;
                     } else {
                         chunk_work.push(reservation);
                     }
-                    imgs.push(img);
+                    images.push(image);
                 }
             }
 
-            if !imgs.is_empty() {
+            if !images.is_empty() {
                 // The reducer widens each asset to f64 and runs a per-pixel
                 // reduction — real CPU work. Run the whole chunk's feed in ONE
                 // blocking job under a shared CPU permit so it neither stalls a
@@ -470,19 +474,21 @@ impl<S: MosaicSource> MosaicTiler<S> {
                 // moves in and back out so it accumulates across chunks.
                 let permit = self.pool.cpu_limiter().acquire().await?;
                 let taken = reducer.take();
-                let cancellation = context.clone();
+                let request_context = context.clone();
                 reducer = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
                     let _chunk_work = chunk_work;
-                    cancellation.check()?;
+                    request_context.check()?;
                     let mut reducer = taken;
-                    for img in imgs {
-                        cancellation.check()?;
+                    for image in images {
+                        request_context.check()?;
                         match reducer.as_mut() {
-                            Some(reducer) => reducer.feed(&img)?,
+                            Some(reducer) => reducer.feed(&image)?,
                             None => {
-                                reducer =
-                                    Some(Reducer::new_raster(selection, raster_rank).feed(&img)?);
+                                reducer = Some(
+                                    Reducer::with_rank_channel(selection, raster_rank)
+                                        .feed(&image)?,
+                                );
                             }
                         }
                     }
@@ -505,17 +511,17 @@ impl<S: MosaicSource> MosaicTiler<S> {
         // per-asset reads/warps used, so it doesn't add an unbounded blocking
         // job on top of the mosaic's CPU budget.
         let permit = self.pool.cpu_limiter().acquire().await?;
-        let cancellation = context.clone();
-        let bytes = tokio::task::spawn_blocking(move || {
+        let request_context = context.clone();
+        let tile_bytes = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            cancellation.check()?;
-            let img = reducer.finish();
-            cancellation.check()?;
-            raster.render_mosaic(&img, compiled.format)
+            request_context.check()?;
+            let image = reducer.finish();
+            request_context.check()?;
+            raster.render_mosaic(&image, compiled.format)
         })
         .await
         .map_err(|e| AgError::Mosaic(format!("render join: {e}")))??;
-        Ok(Some(bytes))
+        Ok(Some(tile_bytes))
     }
 }
 
@@ -917,8 +923,8 @@ mod tests {
 
     #[test]
     fn injected_block_cache_is_shared() {
-        use crate::io::CacheConfig;
-        let cache = Arc::new(BlockCache::new(CacheConfig::default()));
+        use crate::io::BlockCacheConfig;
+        let cache = Arc::new(BlockCache::new(BlockCacheConfig::default()));
         let m = MosaicTiler::builder(NoAssets)
             .block_cache(Arc::clone(&cache))
             .build();

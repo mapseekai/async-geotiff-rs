@@ -25,12 +25,12 @@ pub enum SnapshotPolicy {
 
 pub(crate) struct SnapshotStore {
     inner: Arc<dyn ObjectStore>,
-    budget: crate::resource::WorkBudget,
+    budget: crate::work_budget::WorkBudget,
     meta: ObjectMeta,
     max_range_bytes: u64,
     max_metadata_bytes: u64,
     metadata_bytes: AtomicU64,
-    reading_metadata: AtomicBool,
+    is_reading_metadata: AtomicBool,
 }
 impl std::fmt::Debug for SnapshotStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -85,7 +85,7 @@ impl SnapshotStore {
         policy: SnapshotPolicy,
         max_range_bytes: u64,
         max_metadata_bytes: u64,
-        budget: crate::resource::WorkBudget,
+        budget: crate::work_budget::WorkBudget,
     ) -> Result<Arc<Self>> {
         if max_range_bytes == 0 || max_metadata_bytes == 0 {
             return Err(invalid("snapshot byte limits must be positive"));
@@ -96,7 +96,7 @@ impl SnapshotStore {
             store: "snapshot",
             source: Box::new(error),
         })?;
-        let first = inner
+        let probe_response = inner
             .get_opts(
                 &path,
                 GetOptions {
@@ -105,21 +105,21 @@ impl SnapshotStore {
                 },
             )
             .await?;
-        let meta = &first.meta;
-        let strong = meta
+        let meta = &probe_response.meta;
+        let has_strong_etag = meta
             .e_tag
             .as_deref()
             .is_some_and(|e| !e.trim().is_empty() && !e.starts_with("W/") && e != "*");
         if policy == SnapshotPolicy::RequireValidator
-            && !strong
+            && !has_strong_etag
             && meta.version.as_deref().is_none_or(str::is_empty)
         {
             return Err(invalid("source lacks a strong ETag/version; explicitly choose AssumeImmutable only for immutable sources"));
         }
-        if first.range != (0..1) || meta.size == 0 {
+        if probe_response.range != (0..1) || meta.size == 0 {
             return Err(invalid("snapshot probe returned an invalid range"));
         }
-        let meta = collect_bounded(first, 1, reservation).await?.meta;
+        let meta = collect_bounded(probe_response, 1, reservation).await?.meta;
         Ok(Arc::new(Self {
             inner,
             budget,
@@ -127,14 +127,14 @@ impl SnapshotStore {
             max_range_bytes,
             max_metadata_bytes,
             metadata_bytes: AtomicU64::new(1),
-            reading_metadata: AtomicBool::new(true),
+            is_reading_metadata: AtomicBool::new(true),
         }))
     }
-    pub(crate) fn size(&self) -> u64 {
+    pub(crate) fn byte_size(&self) -> u64 {
         self.meta.size
     }
     pub(crate) fn finish_metadata(&self) {
-        self.reading_metadata.store(false, Ordering::Release);
+        self.is_reading_metadata.store(false, Ordering::Release);
     }
     pub(crate) fn cache_identity(&self, source: &str) -> String {
         serde_json::to_string(&(source, &self.meta.e_tag, &self.meta.version, self.meta.size))
@@ -149,7 +149,7 @@ impl SnapshotStore {
             _ => return Err(invalid("snapshot reads must use a nonempty bounded range")),
         };
         let requested = requested.start..requested.end.min(self.meta.size);
-        let range_limit = if self.reading_metadata.load(Ordering::Acquire) {
+        let range_limit = if self.is_reading_metadata.load(Ordering::Acquire) {
             self.max_metadata_bytes
         } else {
             self.max_range_bytes
@@ -159,7 +159,7 @@ impl SnapshotStore {
             .checked_sub(requested.start)
             .filter(|&n| n > 0 && n <= range_limit)
             .ok_or_else(|| invalid("source range exceeds snapshot byte limit or extent"))?;
-        if self.reading_metadata.load(Ordering::Acquire) {
+        if self.is_reading_metadata.load(Ordering::Acquire) {
             self.metadata_bytes
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                     n.checked_add(len).filter(|&n| n <= self.max_metadata_bytes)
@@ -193,7 +193,7 @@ impl SnapshotStore {
 async fn collect_bounded(
     mut result: GetResult,
     limit: u64,
-    reservation: crate::resource::WorkReservation,
+    reservation: crate::work_budget::WorkReservation,
 ) -> Result<GetResult> {
     let capacity =
         usize::try_from(limit).map_err(|_| invalid("range too large for this platform"))?;
@@ -222,7 +222,7 @@ async fn collect_bounded(
     }
     struct AccountedBytes {
         bytes: Bytes,
-        _reservation: crate::resource::WorkReservation,
+        _reservation: crate::work_budget::WorkReservation,
     }
     impl AsRef<[u8]> for AccountedBytes {
         fn as_ref(&self) -> &[u8] {
@@ -245,10 +245,10 @@ async fn collect_bounded(
 }
 #[async_trait]
 impl ObjectStore for SnapshotStore {
-    async fn get_opts(&self, p: &Path, o: GetOptions) -> Result<GetResult> {
-        self.read(p, o).await
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        self.read(location, options).await
     }
-    async fn get_ranges(&self, p: &Path, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
+    async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
         let total = ranges
             .iter()
             .try_fold(0u64, |sum, r| {
@@ -262,7 +262,7 @@ impl ObjectStore for SnapshotStore {
         // conditional and bounded get_opts implementation above.
         coalesce_ranges(
             ranges,
-            |range| self.get_range(p, range),
+            |range| self.get_range(location, range),
             OBJECT_STORE_COALESCE_DEFAULT,
         )
         .await
@@ -296,16 +296,16 @@ impl ObjectStore for SnapshotStore {
 
 /// Inspect declared counts before async-tiff allocates tag maps/value vectors.
 pub(crate) async fn preflight_ifd(
-    fetch: &impl async_tiff::metadata::MetadataFetch,
+    fetcher: &impl async_tiff::metadata::MetadataFetch,
     offset: u64,
     bigtiff: bool,
     endian: async_tiff::reader::Endianness,
     config: &crate::io::ReaderConfig,
-    remaining: u64,
+    remaining_bytes: u64,
 ) -> crate::error::AgResult<u64> {
     use crate::error::AgError;
     let malformed = || AgError::Tiff("invalid or oversized TIFF directory".into());
-    let integer = |bytes: &[u8]| -> u64 {
+    let read_uint = |bytes: &[u8]| -> u64 {
         match endian {
             async_tiff::reader::Endianness::LittleEndian => {
                 bytes.iter().rev().fold(0, |n, &b| (n << 8) | u64::from(b))
@@ -317,45 +317,45 @@ pub(crate) async fn preflight_ifd(
     };
     let header_size = if bigtiff { 8 } else { 2 };
     let stride = if bigtiff { 20 } else { 12 };
-    let inline = if bigtiff { 8 } else { 4 };
+    let inline_max_bytes = if bigtiff { 8 } else { 4 };
     let header_end = offset.checked_add(header_size).ok_or_else(malformed)?;
-    let size = config.snapshot_size.unwrap_or(u64::MAX);
-    if header_end > size {
+    let snapshot_bytes = config.snapshot_bytes.unwrap_or(u64::MAX);
+    if header_end > snapshot_bytes {
         return Err(malformed());
     }
-    let header = fetch
+    let header = fetcher
         .fetch(offset..header_end)
         .await
         .map_err(|e| resource_error(&e).unwrap_or_else(malformed))?;
     if header.len() != header_size as usize {
         return Err(malformed());
     }
-    let entries = integer(&header);
-    if entries > config.max_ifd_entries {
+    let entry_count = read_uint(&header);
+    if entry_count > config.max_ifd_entries {
         return Err(malformed());
     }
-    let table_size = entries
+    let table_size = entry_count
         .checked_mul(stride)
-        .and_then(|n| n.checked_add(inline))
+        .and_then(|n| n.checked_add(inline_max_bytes))
         .ok_or_else(malformed)?;
     let table_end = header_end.checked_add(table_size).ok_or_else(malformed)?;
-    if table_end > size || table_size > config.max_metadata_bytes {
+    if table_end > snapshot_bytes || table_size > config.max_metadata_bytes {
         return Err(malformed());
     }
-    let table = fetch
+    let table = fetcher
         .fetch(header_end..table_end)
         .await
         .map_err(|e| resource_error(&e).unwrap_or_else(malformed))?;
     if table.len() != table_size as usize {
         return Err(malformed());
     }
-    let mut allocation = entries
+    let mut allocation = entry_count
         .checked_mul(
             (std::mem::size_of::<(async_tiff::tags::Tag, async_tiff::TagValue)>() * 2) as u64,
         )
         .ok_or_else(malformed)?;
-    for entry in table[..(entries * stride) as usize].chunks_exact(stride as usize) {
-        let kind = integer(&entry[2..4]);
+    for entry in table[..(entry_count * stride) as usize].chunks_exact(stride as usize) {
+        let kind = read_uint(&entry[2..4]);
         let element_bytes = match kind {
             1 | 2 | 6 | 7 => 1,
             3 | 8 => 2,
@@ -363,21 +363,24 @@ pub(crate) async fn preflight_ifd(
             5 | 10 | 12 | 16 | 17 | 18 => 8,
             _ => return Err(malformed()),
         };
-        let count = integer(&entry[4..(4 + inline) as usize]);
+        let count = read_uint(&entry[4..(4 + inline_max_bytes) as usize]);
         let bytes = count.checked_mul(element_bytes).ok_or_else(malformed)?;
-        if bytes > inline {
-            let pointer = integer(&entry[(4 + inline) as usize..]);
-            if pointer.checked_add(bytes).is_none_or(|end| end > size) {
+        if bytes > inline_max_bytes {
+            let pointer = read_uint(&entry[(4 + inline_max_bytes) as usize..]);
+            if pointer
+                .checked_add(bytes)
+                .is_none_or(|end| end > snapshot_bytes)
+            {
                 return Err(malformed());
             }
         }
         // Raw vector, TagValue list, and converted IFD arrays can coexist.
-        let values = count
+        let value_bytes = count
             .checked_mul((std::mem::size_of::<async_tiff::TagValue>() * 3) as u64)
             .and_then(|n| n.checked_add(bytes))
             .ok_or_else(malformed)?;
-        allocation = allocation.checked_add(values).ok_or_else(malformed)?;
-        if allocation > remaining {
+        allocation = allocation.checked_add(value_bytes).ok_or_else(malformed)?;
+        if allocation > remaining_bytes {
             return Err(malformed());
         }
     }
@@ -441,7 +444,7 @@ mod tests {
         response
             .attributes
             .insert(object_store::Attribute::ContentType, "image/tiff".into());
-        let budget = crate::resource::WorkBudget::new(4);
+        let budget = crate::work_budget::WorkBudget::new(4);
         let response = collect_bounded(response, 4, budget.try_reserve(4).unwrap())
             .await
             .unwrap();
@@ -472,7 +475,7 @@ mod tests {
             .put(&path, Bytes::from_static(b"abcd").into())
             .await
             .unwrap();
-        let budget = crate::resource::WorkBudget::new(16);
+        let budget = crate::work_budget::WorkBudget::new(16);
         let snapshot = SnapshotStore::open(
             memory,
             path.clone(),
@@ -500,7 +503,7 @@ mod tests {
             .put(&path, Bytes::from_static(b"abcd").into())
             .await
             .unwrap();
-        let budget = crate::resource::WorkBudget::new(16);
+        let budget = crate::work_budget::WorkBudget::new(16);
         let snapshot = SnapshotStore::open(
             memory.clone(),
             path.clone(),
@@ -531,104 +534,101 @@ mod tests {
         assert_eq!(budget.used_bytes(), 0);
     }
 
-    mod http {
-        use super::*;
-        #[tokio::test]
-        async fn snapshot_requires_strong_validator_and_checks_ignored_conditionals() {
-            use axum::{
-                http::{HeaderMap, StatusCode},
-                routing::get,
-                Router,
-            };
-            use std::sync::atomic::AtomicUsize;
-            let mode = Arc::new(AtomicUsize::new(0));
-            let state = mode.clone();
-            let app = Router::new().route(
-                "/bytes",
-                get(move |headers: HeaderMap| {
-                    let state = state.clone();
-                    async move {
-                        let mode = state.load(Ordering::SeqCst);
-                        let mut out = HeaderMap::new();
-                        out.insert("content-range", "bytes 0-0/4".parse().unwrap());
-                        match mode {
-                            1 => {
-                                out.insert("etag", "W/\"v1\"".parse().unwrap());
-                            }
-                            2 => {
-                                out.insert("etag", "\"v1\"".parse().unwrap());
-                            }
-                            3 => {
-                                assert_eq!(headers["if-match"], "\"v1\"");
-                                out.insert("etag", "\"v2\"".parse().unwrap());
-                            }
-                            _ => {}
+    #[tokio::test]
+    async fn snapshot_requires_strong_validator_and_checks_ignored_conditionals() {
+        use axum::{
+            http::{HeaderMap, StatusCode},
+            routing::get,
+            Router,
+        };
+        use std::sync::atomic::AtomicUsize;
+        let mode = Arc::new(AtomicUsize::new(0));
+        let state = mode.clone();
+        let app = Router::new().route(
+            "/bytes",
+            get(move |headers: HeaderMap| {
+                let state = state.clone();
+                async move {
+                    let mode = state.load(Ordering::SeqCst);
+                    let mut out = HeaderMap::new();
+                    out.insert("content-range", "bytes 0-0/4".parse().unwrap());
+                    match mode {
+                        1 => {
+                            out.insert("etag", "W/\"v1\"".parse().unwrap());
                         }
-                        (StatusCode::PARTIAL_CONTENT, out, "a")
+                        2 => {
+                            out.insert("etag", "\"v1\"".parse().unwrap());
+                        }
+                        3 => {
+                            assert_eq!(headers["if-match"], "\"v1\"");
+                            out.insert("etag", "\"v2\"".parse().unwrap());
+                        }
+                        _ => {}
                     }
-                }),
-            );
-            let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = socket.local_addr().unwrap();
-            let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
-            let store = Arc::new(
-                object_store::http::HttpBuilder::new()
-                    .with_url(format!("http://{addr}/bytes"))
-                    .with_client_options(ClientOptions::new().with_allow_http(true))
-                    .build()
-                    .unwrap(),
-            );
-            let path = Path::from("");
-            let budget = crate::resource::WorkBudget::new(100);
-            assert!(SnapshotStore::open(
-                store.clone(),
-                path.clone(),
-                SnapshotPolicy::RequireValidator,
-                16,
-                16,
-                budget.clone()
-            )
-            .await
-            .is_err());
-            assert!(SnapshotStore::open(
-                store.clone(),
-                path.clone(),
-                SnapshotPolicy::AssumeImmutable,
-                16,
-                16,
-                budget.clone()
-            )
-            .await
-            .is_ok());
-            mode.store(1, Ordering::SeqCst);
-            assert!(SnapshotStore::open(
-                store.clone(),
-                path.clone(),
-                SnapshotPolicy::RequireValidator,
-                16,
-                16,
-                budget.clone()
-            )
-            .await
-            .is_err());
-            mode.store(2, Ordering::SeqCst);
-            let snapshot = SnapshotStore::open(
-                store,
-                path.clone(),
-                SnapshotPolicy::RequireValidator,
-                16,
-                16,
-                budget,
-            )
-            .await
-            .unwrap();
-            snapshot.finish_metadata();
-            mode.store(3, Ordering::SeqCst);
-            assert!(
-                snapshot.get_range(&path, 0..1).await.is_err(),
-                "response validator mismatch must fail even when the server ignores If-Match"
-            );
-            server.abort();
-        }
+                    (StatusCode::PARTIAL_CONTENT, out, "a")
+                }
+            }),
+        );
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+        let store = Arc::new(
+            object_store::http::HttpBuilder::new()
+                .with_url(format!("http://{addr}/bytes"))
+                .with_client_options(ClientOptions::new().with_allow_http(true))
+                .build()
+                .unwrap(),
+        );
+        let path = Path::from("");
+        let budget = crate::work_budget::WorkBudget::new(100);
+        assert!(SnapshotStore::open(
+            store.clone(),
+            path.clone(),
+            SnapshotPolicy::RequireValidator,
+            16,
+            16,
+            budget.clone()
+        )
+        .await
+        .is_err());
+        assert!(SnapshotStore::open(
+            store.clone(),
+            path.clone(),
+            SnapshotPolicy::AssumeImmutable,
+            16,
+            16,
+            budget.clone()
+        )
+        .await
+        .is_ok());
+        mode.store(1, Ordering::SeqCst);
+        assert!(SnapshotStore::open(
+            store.clone(),
+            path.clone(),
+            SnapshotPolicy::RequireValidator,
+            16,
+            16,
+            budget.clone()
+        )
+        .await
+        .is_err());
+        mode.store(2, Ordering::SeqCst);
+        let snapshot = SnapshotStore::open(
+            store,
+            path.clone(),
+            SnapshotPolicy::RequireValidator,
+            16,
+            16,
+            budget,
+        )
+        .await
+        .unwrap();
+        snapshot.finish_metadata();
+        mode.store(3, Ordering::SeqCst);
+        assert!(
+            snapshot.get_range(&path, 0..1).await.is_err(),
+            "response validator mismatch must fail even when the server ignores If-Match"
+        );
+        server.abort();
     }
 }

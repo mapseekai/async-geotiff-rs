@@ -66,15 +66,15 @@ impl PixelData {
         }
     }
 
-    /// Convert a single band `b` to an owned `Array2<f64>`. Cheaper than
+    /// Convert a single band `band_index` to an owned `Array2<f64>`. Cheaper than
     /// [`to_f64`](Self::to_f64) when only a few of many bands are rendered: it
-    /// touches one band, not the whole `(bands, H, W)` cube. Panics if `b` is
+    /// touches one band, not the whole `(bands, H, W)` cube. Panics if `band_index` is
     /// out of range — callers validate `bidx` first.
-    pub fn band_to_f64(&self, b: usize) -> Array2<f64> {
+    pub fn band_to_f64(&self, band_index: usize) -> Array2<f64> {
         use ndarray::Axis;
         macro_rules! conv {
             ($a:expr) => {
-                $a.index_axis(Axis(0), b).mapv(|v| v as f64)
+                $a.index_axis(Axis(0), band_index).mapv(|v| v as f64)
             };
         }
         match self {
@@ -84,7 +84,7 @@ impl PixelData {
             Self::U32(a) => conv!(a),
             Self::I32(a) => conv!(a),
             Self::F32(a) => conv!(a),
-            Self::F64(a) => a.index_axis(Axis(0), b).to_owned(),
+            Self::F64(a) => a.index_axis(Axis(0), band_index).to_owned(),
         }
     }
 
@@ -107,33 +107,33 @@ impl PixelData {
         }
     }
 
-    /// Split off band `b` as an `Array2<bool>` (truthy = non-zero) and
+    /// Split off band `band_index` as an `Array2<bool>` (truthy = non-zero) and
     /// return the remaining planar `(bands-1, H, W)` buffer. Used by the
     /// CogReader to promote an `ExtraSamples=Alpha` band to a validity
     /// mask after stitching, mirroring rio-tiler's alpha-band priority.
-    pub fn split_off_band(self, b: usize) -> Option<(Self, ndarray::Array2<bool>)> {
+    pub fn split_off_band(self, band_index: usize) -> Option<(Self, ndarray::Array2<bool>)> {
         use ndarray::{s, Axis};
         macro_rules! split {
             ($arr:expr, $wrap:ident, $nz:expr) => {{
                 let bands = $arr.shape()[0];
-                if b >= bands {
+                if band_index >= bands {
                     return None;
                 }
-                let alpha = $arr.index_axis(Axis(0), b).mapv($nz);
+                let band_mask = $arr.index_axis(Axis(0), band_index).mapv($nz);
                 let h = $arr.shape()[1];
                 let w = $arr.shape()[2];
-                // Drop band b: select all rows except b.
+                // Drop band: select all rows except `band_index`.
                 let mut keep = Array3::default((bands - 1, h, w));
-                let mut k = 0usize;
-                for src_b in 0..bands {
-                    if src_b == b {
+                let mut dst_band = 0usize;
+                for src_band in 0..bands {
+                    if src_band == band_index {
                         continue;
                     }
-                    keep.slice_mut(s![k, .., ..])
-                        .assign(&$arr.index_axis(Axis(0), src_b));
-                    k += 1;
+                    keep.slice_mut(s![dst_band, .., ..])
+                        .assign(&$arr.index_axis(Axis(0), src_band));
+                    dst_band += 1;
                 }
-                Some((Self::$wrap(keep), alpha))
+                Some((Self::$wrap(keep), band_mask))
             }};
         }
         match self {

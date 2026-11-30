@@ -2,7 +2,7 @@
 use super::{Colors, RasterMosaic, RasterPlan};
 use crate::{
     error::{AgError, AgResult},
-    render::{colormap::builtin_lut, expression},
+    render::{colormap::build_builtin_lut, expression},
     style::{
         stretch::{Statistics, Stretch},
         RasterStyle, TileFormat, TileStyle,
@@ -29,7 +29,7 @@ fn sdk_error(error: raster_style::Error) -> AgError {
 
 // The SDK has already checked types. This second boundary rejects capabilities
 // we cannot execute instead of silently accepting fields from the larger spec.
-fn only(value: &Value, allowed: &[&str], path: &str) -> AgResult<()> {
+fn check_allowed_keys(value: &Value, allowed: &[&str], path: &str) -> AgResult<()> {
     if let Some(object) = value.as_object() {
         for key in object.keys() {
             if !allowed.contains(&key.as_str()) {
@@ -65,9 +65,9 @@ impl TileStyle {
         style
             .require_extension_support(supported)
             .map_err(sdk_error)?;
-        let v = style.as_value();
-        only(
-            v,
+        let style_value = style.as_value();
+        check_allowed_keys(
+            style_value,
             &[
                 "version",
                 "renderer",
@@ -84,8 +84,8 @@ impl TileStyle {
             ],
             "",
         )?;
-        let renderer = &v["renderer"];
-        only(
+        let renderer = &style_value["renderer"];
+        check_allowed_keys(
             renderer,
             &[
                 "type",
@@ -99,7 +99,8 @@ impl TileStyle {
             ],
             "/renderer",
         )?;
-        if v.pointer("/calibration/mode")
+        if style_value
+            .pointer("/calibration/mode")
             .is_some_and(|mode| mode != "none")
         {
             return Err(unsupported("/calibration"));
@@ -123,7 +124,7 @@ impl TileStyle {
         dependencies.sort_unstable();
         dependencies.dedup();
 
-        let mosaic = if let Some(mosaic) = v.get("raster:mosaic") {
+        let mosaic = if let Some(mosaic) = style_value.get("raster:mosaic") {
             if !cfg!(feature = "mosaic") {
                 return Err(unsupported("/raster:mosaic (enable the mosaic feature)"));
             }
@@ -132,13 +133,14 @@ impl TileStyle {
                 .expect("validated selection")
                 .to_owned();
             let after_channels = mosaic["stage"] == "after_channels";
-            let rank = mosaic["rank_channel"].as_f64().unwrap_or(1.0) as usize - 1;
+            let rank_channel_index = mosaic["rank_channel"].as_f64().unwrap_or(1.0) as usize - 1;
             let channels = if after_channels {
                 inputs.len()
             } else {
                 dependencies.len()
             };
-            if matches!(selection.as_str(), "highest" | "lowest") && rank >= channels {
+            if matches!(selection.as_str(), "highest" | "lowest") && rank_channel_index >= channels
+            {
                 return Err(AgError::query(
                     "/raster:mosaic/rank_channel",
                     "outside the compiled channel dependencies",
@@ -149,20 +151,20 @@ impl TileStyle {
                 selection,
                 after_channels,
                 #[cfg(feature = "mosaic")]
-                rank,
+                rank_channel_index,
             })
         } else {
             None
         };
 
-        let stretch = &v["stretch"];
-        let method = stretch["method"].as_str().unwrap_or("none");
-        let transfer = Stretch::parse(stretch, inputs.len());
-        let statistics = Statistics::parse(&v["statistics"])?;
+        let stretch_value = &style_value["stretch"];
+        let method = stretch_value["method"].as_str().unwrap_or("none");
+        let stretch = Stretch::parse(stretch_value, inputs.len());
+        let statistics = Statistics::parse(&style_value["statistics"])?;
 
-        only(&v["effects"], &["color_formula"], "/effects")?;
+        check_allowed_keys(&style_value["effects"], &["color_formula"], "/effects")?;
         let mut gamma = Vec::new();
-        if let Some(ops) = v
+        if let Some(ops) = style_value
             .pointer("/effects/color_formula")
             .and_then(Value::as_array)
         {
@@ -181,18 +183,18 @@ impl TileStyle {
         }
         let data_domain = method == "none" && gamma.is_empty();
         let colors = compile_colors(renderer, kind, data_domain)?;
-        only(
-            &v["raster:tile"],
+        check_allowed_keys(
+            &style_value["raster:tile"],
             &["format", "tilesize", "lossless"],
             "/raster:tile",
         )?;
-        let format = match v
+        let format = match style_value
             .pointer("/raster:tile/format")
             .and_then(Value::as_str)
             .unwrap_or("png")
         {
             "png" => TileFormat::Png,
-            "webp" if v.pointer("/raster:tile/lossless") == Some(&Value::Bool(true)) => {
+            "webp" if style_value.pointer("/raster:tile/lossless") == Some(&Value::Bool(true)) => {
                 TileFormat::Webp
             }
             _ => {
@@ -201,59 +203,59 @@ impl TileStyle {
                 ))
             }
         };
-        format.ensure_available()?;
+        format.check_available()?;
         let resampler = |key: &str| -> AgResult<Resampling> {
-            let name = v["resampling"][key].as_str().unwrap_or("nearest");
+            let name = style_value["resampling"][key].as_str().unwrap_or("nearest");
             if name == "mode" {
                 return Err(unsupported(&format!("/resampling/{key} (mode Alpha)")));
             }
             Resampling::parse(name).ok_or_else(|| unsupported(&format!("/resampling/{key}")))
         };
-        let (statistics_key, stretch_key) = if transfer.needs_statistics() {
+        let (statistics_key, stretch_key) = if stretch.needs_statistics() {
             let key = serde_json::json!({
                 "bidx": renderer.get("bidx"), "expression": renderer.get("expression"),
-                "language": renderer.get("language"), "resampling": v.get("resampling"),
-                "nodata": v.get("nodata"), "calibration": v.get("calibration"),
-                "raster:mosaic": v.get("raster:mosaic"), "statistics": v.get("statistics")
+                "language": renderer.get("language"), "resampling": style_value.get("resampling"),
+                "nodata": style_value.get("nodata"), "calibration": style_value.get("calibration"),
+                "raster:mosaic": style_value.get("raster:mosaic"), "statistics": style_value.get("statistics")
             })
             .to_string();
-            let mut stretch = stretch.clone();
-            if let Some(object) = stretch.as_object_mut() {
+            let mut stretch_json = stretch_value.clone();
+            if let Some(object) = stretch_json.as_object_mut() {
                 object.remove("range_policy");
             }
-            (key, stretch.to_string())
+            (key, stretch_json.to_string())
         } else {
             (String::new(), String::new())
         };
         let out = Self {
-            nodata: v["nodata"]
+            nodata: style_value["nodata"]
                 .as_f64()
-                .or_else(|| (v["nodata"] == "nan").then_some(f64::NAN)),
+                .or_else(|| (style_value["nodata"] == "nan").then_some(f64::NAN)),
             resampling: resampler("read")?,
             reproject: resampler("reproject")?,
-            tilesize: v
+            tilesize: style_value
                 .pointer("/raster:tile/tilesize")
                 .and_then(Value::as_f64)
                 .unwrap_or(256.0) as u32,
             format,
             raster: Arc::new(RasterPlan {
-                key: style.to_json().map_err(sdk_error)?,
+                style_json: style.to_json().map_err(sdk_error)?,
                 categorical: kind == "categorized",
                 mosaic,
                 inputs,
                 dependencies,
-                stretch: transfer,
+                stretch,
                 statistics,
-                transparent: stretch["range_policy"] == "transparent",
+                mask_out_of_range: stretch_value["range_policy"] == "transparent",
                 colors,
                 gamma,
-                opacity: v["opacity"].as_f64().unwrap_or(1.0),
+                opacity: style_value["opacity"].as_f64().unwrap_or(1.0),
                 statistics_key,
                 stretch_key,
                 rgb_luts: Arc::default(),
             }),
         };
-        if !crate::style::params::ALLOWED_TILE_SIZES.contains(&out.tilesize) {
+        if !crate::style::tile_style::ALLOWED_TILE_SIZES.contains(&out.tilesize) {
             return Err(unsupported(
                 "/raster:tile/tilesize (use 64, 128, 256, 512 or 1024)",
             ));
@@ -263,7 +265,7 @@ impl TileStyle {
 
     /// The normalized Raster Style protocol document.
     pub fn raster_style_json(&self) -> &str {
-        &self.raster.key
+        &self.raster.style_json
     }
 }
 
@@ -309,7 +311,7 @@ fn compile_colors(renderer: &Value, kind: &str, data_domain: bool) -> AgResult<C
                 if kind == "categorized" {
                     return Err(unsupported("/renderer/colormap_name"));
                 }
-                Colors::Named(Box::new(builtin_lut(name)?))
+                Colors::Named(Box::new(build_builtin_lut(name)?))
             } else if let Some(map) = renderer["colormap"].as_object() {
                 let mut entries = map
                     .iter()

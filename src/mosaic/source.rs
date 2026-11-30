@@ -5,7 +5,7 @@ use crate::error::AgResult;
 use crate::tms::TileCoord;
 use crate::{
     blocking::CpuLimiter,
-    resource::{WorkBudget, WorkReservation},
+    work_budget::{WorkBudget, WorkReservation},
 };
 use std::{collections::HashSet, sync::OnceLock};
 
@@ -77,7 +77,7 @@ pub(crate) struct AssetDiscovery {
     seen: HashSet<String>,
     assets: Vec<AssetRef>,
     work: Vec<WorkReservation>,
-    bytes: usize,
+    retained_bytes: usize,
 }
 
 impl AssetDiscovery {
@@ -87,7 +87,7 @@ impl AssetDiscovery {
             seen: HashSet::new(),
             assets: Vec::new(),
             work: Vec::new(),
-            bytes: 0,
+            retained_bytes: 0,
         }
     }
     pub(crate) fn push(&mut self, url: &str, source_id: &str, bbox: Bbox) -> AgResult<()> {
@@ -105,12 +105,12 @@ impl AssetDiscovery {
             )));
         }
         // Include URL identity, hash table, Vec capacity and lease overhead.
-        let bytes = url
+        let next_total_bytes = url
             .len()
             .checked_mul(2)
             .and_then(|n| n.checked_add(source_id.len()))
             .and_then(|n| n.checked_add(512))
-            .and_then(|n| self.bytes.checked_add(n))
+            .and_then(|n| self.retained_bytes.checked_add(n))
             .filter(|n| *n <= self.options.max_asset_bytes)
             .ok_or_else(|| {
                 crate::error::AgError::ResourceLimit(
@@ -120,9 +120,9 @@ impl AssetDiscovery {
         self.work.push(
             self.options
                 .work_budget
-                .try_reserve((bytes - self.bytes) as u64)?,
+                .try_reserve((next_total_bytes - self.retained_bytes) as u64)?,
         );
-        self.bytes = bytes;
+        self.retained_bytes = next_total_bytes;
         self.seen.insert(url.to_owned());
         self.assets.push(AssetRef {
             url: url.to_owned(),

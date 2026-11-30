@@ -12,31 +12,31 @@ use crate::error::{AgError, AgResult};
 use crate::pixel::{ImageData, PixelData};
 use crate::warp::resampler::{BandView, Resampling};
 
-const WARP_EDGE_EPS: f64 = 1e-9;
+const WARP_EDGE_EPSILON_PX: f64 = 1e-9;
 const WARP_GRID_SIZE: usize = 32;
-const SUBTILE_MAX_ERR_PX: f64 = 0.33;
+const TILE_AFFINE_MAX_ERR_PX: f64 = 0.33;
 
 /// Source-pixel coords `(sc, sr)` for every dst column of dst row `r`,
 /// using the warp grid, converted from corner coordinates to sample centers.
 fn row_src_coords(
     r: usize,
-    dst_h: usize,
-    dst_w: usize,
+    dst_height: usize,
+    dst_width: usize,
     col_table: &[(usize, usize, f64)],
-    grid_src_pix: &[(f64, f64)],
+    grid_src_pixels: &[(f64, f64)],
 ) -> Vec<(f64, f64)> {
-    let gi = (r as f64 + 0.5) * (WARP_GRID_SIZE as f64) / (dst_h as f64);
+    let gi = (r as f64 + 0.5) * (WARP_GRID_SIZE as f64) / (dst_height as f64);
     let i0 = (gi.floor() as usize).min(WARP_GRID_SIZE - 1);
     let i1 = i0 + 1;
     let di = gi - i0 as f64;
     let row_i0 = i0 * (WARP_GRID_SIZE + 1);
     let row_i1 = i1 * (WARP_GRID_SIZE + 1);
-    let mut out = Vec::with_capacity(dst_w);
+    let mut out = Vec::with_capacity(dst_width);
     for &(j0, j1, dj) in col_table.iter() {
-        let p00 = grid_src_pix[row_i0 + j0];
-        let p01 = grid_src_pix[row_i0 + j1];
-        let p10 = grid_src_pix[row_i1 + j0];
-        let p11 = grid_src_pix[row_i1 + j1];
+        let p00 = grid_src_pixels[row_i0 + j0];
+        let p01 = grid_src_pixels[row_i0 + j1];
+        let p10 = grid_src_pixels[row_i1 + j0];
+        let p11 = grid_src_pixels[row_i1 + j1];
         let w00 = (1.0 - di) * (1.0 - dj);
         let w01 = (1.0 - di) * dj;
         let w10 = di * (1.0 - dj);
@@ -59,11 +59,13 @@ pub fn warp(
     src: &ImageData,
     dst_crs: &Crs,
     dst_bbox: Bbox,
-    dst_w: usize,
-    dst_h: usize,
+    dst_width: usize,
+    dst_height: usize,
     resampling: Resampling,
 ) -> AgResult<ImageData> {
-    warp_impl(src, None, dst_crs, dst_bbox, dst_w, dst_h, resampling)
+    warp_bands(
+        src, None, dst_crs, dst_bbox, dst_width, dst_height, resampling,
+    )
 }
 
 /// Warp a nonempty list of validated source band indices with independent interpolation validity.
@@ -73,34 +75,34 @@ pub(crate) fn warp_selected(
     selected: &[usize],
     dst_crs: &Crs,
     dst_bbox: Bbox,
-    dst_w: usize,
-    dst_h: usize,
+    dst_width: usize,
+    dst_height: usize,
     resampling: Resampling,
 ) -> AgResult<ImageData> {
-    warp_impl(
+    warp_bands(
         src,
         Some(selected),
         dst_crs,
         dst_bbox,
-        dst_w,
-        dst_h,
+        dst_width,
+        dst_height,
         resampling,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn warp_impl(
+fn warp_bands(
     src: &ImageData,
     selected: Option<&[usize]>,
     dst_crs: &Crs,
     dst_bbox: Bbox,
-    dst_w: usize,
-    dst_h: usize,
+    dst_width: usize,
+    dst_height: usize,
     resampling: Resampling,
 ) -> AgResult<ImageData> {
     let source_shape = (src.pixels.bands(), src.pixels.height(), src.pixels.width());
-    if dst_w == 0
-        || dst_h == 0
+    if dst_width == 0
+        || dst_height == 0
         || source_shape.0 == 0
         || source_shape.1 == 0
         || source_shape.2 == 0
@@ -120,11 +122,11 @@ fn warp_impl(
     }
     let dst_transform = GeoTransform::from_gdal(&[
         dst_bbox.xmin,
-        dst_bbox.width() / dst_w as f64,
+        dst_bbox.width() / dst_width as f64,
         0.0,
         dst_bbox.ymax,
         0.0,
-        -dst_bbox.height() / dst_h as f64,
+        -dst_bbox.height() / dst_height as f64,
     ]);
 
     let src_inv = src
@@ -134,48 +136,48 @@ fn warp_impl(
 
     // Fast path: same CRS — SIMD-accelerated crop+resize via
     // fast_image_resize. Only when the tile maps *fully inside* the source
-    // image: warp_affine clamps its CropBox to the image and resizes that
+    // image: warp_same_crs_nearest clamps its CropBox to the image and resizes that
     // into the full dst tile, so a boundary tile (mapping partly outside
     // the COG) would stretch the valid strip across the whole tile. Such
     // tiles fall through to the scalar grid path below, which returns
-    // transparent fill for out-of-bounds source coords. WARP_EDGE_EPS
+    // transparent fill for out-of-bounds source coords. WARP_EDGE_EPSILON_PX
     // permits only numerical rounding, not a cropped half-pixel halo.
     let origin = src.transform.forward(0.0, 0.0);
     let col_axis = src.transform.forward(1.0, 0.0);
     let row_axis = src.transform.forward(0.0, 1.0);
-    let north_up = col_axis.0 > origin.0
+    let is_north_up = col_axis.0 > origin.0
         && row_axis.1 < origin.1
         && col_axis.1 == origin.1
         && row_axis.0 == origin.0;
-    let nearest = if selected.is_none() && resampling == Resampling::Nearest && src.nodata.is_none()
-    {
-        match &src.pixels {
-            PixelData::U8(pixels) => Some(NearestPixels::U8(pixels)),
-            PixelData::U16(pixels) => Some(NearestPixels::U16(pixels)),
-            _ => None,
-        }
-    } else {
-        None
-    };
-    if let Some(pixels) = nearest.filter(|_| &src.crs == dst_crs && north_up) {
+    let nearest_pixels =
+        if selected.is_none() && resampling == Resampling::Nearest && src.nodata.is_none() {
+            match &src.pixels {
+                PixelData::U8(pixels) => Some(NearestPixels::U8(pixels)),
+                PixelData::U16(pixels) => Some(NearestPixels::U16(pixels)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+    if let Some(pixels) = nearest_pixels.filter(|_| &src.crs == dst_crs && is_north_up) {
         let (lx, ty) = src_inv.forward(dst_bbox.xmin, dst_bbox.ymax);
         let (rx, by) = src_inv.forward(dst_bbox.xmax, dst_bbox.ymin);
         let (x0, x1) = (lx.min(rx), lx.max(rx));
         let (y0, y1) = (ty.min(by), ty.max(by));
         let sw = src.pixels.width() as f64;
         let sh = src.pixels.height() as f64;
-        let fully_in_bounds = x0 >= -WARP_EDGE_EPS
-            && y0 >= -WARP_EDGE_EPS
-            && x1 <= sw + WARP_EDGE_EPS
-            && y1 <= sh + WARP_EDGE_EPS;
-        if fully_in_bounds {
-            return warp_affine(
+        let is_fully_in_bounds = x0 >= -WARP_EDGE_EPSILON_PX
+            && y0 >= -WARP_EDGE_EPSILON_PX
+            && x1 <= sw + WARP_EDGE_EPSILON_PX
+            && y1 <= sh + WARP_EDGE_EPSILON_PX;
+        if is_fully_in_bounds {
+            return warp_same_crs_nearest(
                 src,
                 pixels,
                 dst_crs,
                 dst_bbox,
-                dst_w,
-                dst_h,
+                dst_width,
+                dst_height,
                 src_inv,
                 dst_transform,
             );
@@ -186,25 +188,25 @@ fn warp_impl(
     // of intermediate dst→src pixel coords. The Projector is fetched from a
     // thread-local cache (see `projection::with_cached`) so back-to-back
     // tile requests on the same worker thread skip PROJ context init.
-    let grid_src_pix = source_control_grid(src_inv, &src.crs, dst_crs, dst_bbox)?;
+    let grid_src_pixels = source_control_grid(src_inv, &src.crs, dst_crs, dst_bbox)?;
 
     // -- 方案2 fast path --
     // If the whole-tile mapping is well-approximated by an axis-aligned
     // rectangle in src pixel space (true for 4326↔3857 in mid-latitudes
-    // over one XYZ tile), reuse the same-CRS warp_affine SIMD path with a
+    // over one XYZ tile), reuse the same-CRS warp_same_crs_nearest SIMD path with a
     // CropBox derived from the grid corners. We accept the path when the
     // max residual at the interior grid samples is below 0.5 src pixels —
     // i.e. sub-pixel error, invisible after resampling.
-    if let Some(pixels) = nearest.filter(|_| &src.crs != dst_crs || north_up) {
-        if let Some(out) = try_subtile_affine(
+    if let Some(pixels) = nearest_pixels.filter(|_| &src.crs != dst_crs || is_north_up) {
+        if let Some(out) = try_tile_affine(
             src,
             pixels,
             dst_crs,
             dst_bbox,
-            dst_w,
-            dst_h,
+            dst_width,
+            dst_height,
             dst_transform,
-            &grid_src_pix,
+            &grid_src_pixels,
             WARP_GRID_SIZE,
         )? {
             return Ok(out);
@@ -220,14 +222,14 @@ fn warp_impl(
     let (src_h, src_w) = (src.pixels.height(), src.pixels.width());
 
     // Per-column precomputation: j0/j1/dj table reused for every row.
-    // Pixel-center sampling: dst column c spans world width 1/dst_w of the
+    // Pixel-center sampling: dst column c spans world width 1/dst_width of the
     // tile; its centre maps to fractional grid index
-    // `(c + 0.5) / dst_w * WARP_GRID_SIZE`.
-    // Earlier (c / dst_w) put the sample at the pixel corner, causing a
+    // `(c + 0.5) / dst_width * WARP_GRID_SIZE`.
+    // Earlier (c / dst_width) put the sample at the pixel corner, causing a
     // 0.5-px global offset versus gdalwarp / rio-tiler.
-    let col_table: Vec<(usize, usize, f64)> = (0..dst_w)
+    let col_table: Vec<(usize, usize, f64)> = (0..dst_width)
         .map(|c| {
-            let gj = (c as f64 + 0.5) * (WARP_GRID_SIZE as f64) / (dst_w as f64);
+            let gj = (c as f64 + 0.5) * (WARP_GRID_SIZE as f64) / (dst_width as f64);
             let j0 = (gj.floor() as usize).min(WARP_GRID_SIZE - 1);
             (j0, j0 + 1, gj - j0 as f64)
         })
@@ -236,31 +238,46 @@ fn warp_impl(
     use rayon::prelude::*;
     let is_average = matches!(resampling, Resampling::Average);
     let footprint_corners = matches!(resampling, Resampling::Average | Resampling::Mode)
-        .then(|| source_pixel_corners(src_inv, &src.crs, dst_crs, dst_transform, dst_w, dst_h))
+        .then(|| {
+            source_pixel_corners(
+                src_inv,
+                &src.crs,
+                dst_crs,
+                dst_transform,
+                dst_width,
+                dst_height,
+            )
+        })
         .transpose()?;
     let mercator_pair = (crate::warp::projection::is_epsg(dst_crs, 4326)
         && crate::warp::projection::is_epsg(&src.crs, 3857))
         || (crate::warp::projection::is_epsg(dst_crs, 3857)
             && crate::warp::projection::is_epsg(&src.crs, 4326));
-    let coord_rows: Vec<Vec<(f64, f64)>> = (0..dst_h)
+    let coord_rows: Vec<Vec<(f64, f64)>> = (0..dst_height)
         .map(|r| {
             if mercator_pair {
                 // Mercator is nonlinear near the poles but affine along each
                 // target row. Two exact projections avoid coarse-grid edge holes.
                 let mut ends = [
                     dst_transform.forward(0.5, r as f64 + 0.5),
-                    dst_transform.forward(dst_w as f64 - 0.5, r as f64 + 0.5),
+                    dst_transform.forward(dst_width as f64 - 0.5, r as f64 + 0.5),
                 ];
                 crate::warp::projection::convert_batch(dst_crs, &src.crs, &mut ends)?;
                 let [a, b] = ends.map(|(x, y)| src_inv.forward(x, y));
-                return Ok((0..dst_w)
+                return Ok((0..dst_width)
                     .map(|c| {
-                        let t = c as f64 / (dst_w - 1).max(1) as f64;
+                        let t = c as f64 / (dst_width - 1).max(1) as f64;
                         (a.0 + (b.0 - a.0) * t - 0.5, a.1 + (b.1 - a.1) * t - 0.5)
                     })
                     .collect());
             }
-            Ok(row_src_coords(r, dst_h, dst_w, &col_table, &grid_src_pix))
+            Ok(row_src_coords(
+                r,
+                dst_height,
+                dst_width,
+                &col_table,
+                &grid_src_pixels,
+            ))
         })
         .collect::<AgResult<_>>()?;
     // Nearest needs only the sampled integer value and its validity, not a
@@ -314,8 +331,8 @@ fn warp_impl(
                 })
         })
     });
-    let mut out = Array3::<f64>::zeros((bands, dst_h, dst_w));
-    let mut mask = Array2::<bool>::from_elem((dst_h, dst_w), true);
+    let mut out = Array3::<f64>::zeros((bands, dst_height, dst_width));
+    let mut mask = Array2::<bool>::from_elem((dst_height, dst_width), true);
     for (output_band, &source_band) in selected_bands.iter().enumerate() {
         let converted = if src_f64.is_some() || matches!(src.pixels, PixelData::F64(_)) {
             None
@@ -349,19 +366,19 @@ fn warp_impl(
         dst_band
             .as_slice_mut()
             .expect("contiguous output band")
-            .par_chunks_mut(dst_w)
+            .par_chunks_mut(dst_width)
             .zip(
                 mask.as_slice_mut()
                     .expect("contiguous output mask")
-                    .par_chunks_mut(dst_w),
+                    .par_chunks_mut(dst_width),
             )
             .enumerate()
             .for_each(|(r, (band_row, mask_row))| {
                 let coords = &coord_rows[r];
                 for (c, &(sc, sr)) in coords.iter().enumerate() {
                     let value = if let Some(corners) = &footprint_corners {
-                        let top = r * (dst_w + 1) + c;
-                        let bottom = (r + 1) * (dst_w + 1) + c;
+                        let top = r * (dst_width + 1) + c;
+                        let bottom = (r + 1) * (dst_width + 1) + c;
                         let footprint = [
                             corners[top],
                             corners[top + 1],
@@ -433,16 +450,16 @@ fn source_pixel_corners(
     src_crs: &Crs,
     dst_crs: &Crs,
     dst_transform: GeoTransform,
-    dst_w: usize,
-    dst_h: usize,
+    dst_width: usize,
+    dst_height: usize,
 ) -> AgResult<Vec<(f64, f64)>> {
-    let corner_count = dst_w
+    let corner_count = dst_width
         .checked_add(1)
-        .and_then(|w| dst_h.checked_add(1).and_then(|h| w.checked_mul(h)))
+        .and_then(|w| dst_height.checked_add(1).and_then(|h| w.checked_mul(h)))
         .ok_or_else(|| AgError::Warp("pixel corner dimensions overflow".into()))?;
     let mut points = Vec::with_capacity(corner_count);
-    for r in 0..=dst_h {
-        for c in 0..=dst_w {
+    for r in 0..=dst_height {
+        for c in 0..=dst_width {
             points.push(dst_transform.forward(c as f64, r as f64));
         }
     }
@@ -529,27 +546,27 @@ fn sample_nearest_native<T: Copy + Default + Into<f64> + Send + Sync>(
 /// Validates the rectangular approximation against the control grid; this
 /// is a bounded approximation, not a claim of exact GDAL transformer parity.
 #[allow(clippy::too_many_arguments)]
-fn try_subtile_affine(
+fn try_tile_affine(
     src: &ImageData,
     nearest: NearestPixels<'_>,
     dst_crs: &Crs,
     dst_bbox: Bbox,
-    dst_w: usize,
-    dst_h: usize,
+    dst_width: usize,
+    dst_height: usize,
     dst_transform: GeoTransform,
-    grid_src_pix: &[(f64, f64)],
-    n: usize,
+    grid_src_pixels: &[(f64, f64)],
+    grid_size: usize,
 ) -> AgResult<Option<ImageData>> {
-    let idx = |i: usize, j: usize| i * (n + 1) + j;
-    let p00 = grid_src_pix[idx(0, 0)];
-    let p0n = grid_src_pix[idx(0, n)];
-    let pn0 = grid_src_pix[idx(n, 0)];
-    let pnn = grid_src_pix[idx(n, n)];
+    let idx = |i: usize, j: usize| i * (grid_size + 1) + j;
+    let p00 = grid_src_pixels[idx(0, 0)];
+    let p0n = grid_src_pixels[idx(0, grid_size)];
+    let pn0 = grid_src_pixels[idx(grid_size, 0)];
+    let pnn = grid_src_pixels[idx(grid_size, grid_size)];
 
     // Crop/resize only represents increasing, axis-aligned source axes.
     // A bilinear four-corner fit can be exact for shear and still be an
     // incorrect model for the rectangular crop actually sent to resize.
-    if !grid_src_pix
+    if !grid_src_pixels
         .iter()
         .all(|&(x, y)| x.is_finite() && y.is_finite())
         || p0n.0 <= p00.0
@@ -561,13 +578,13 @@ fn try_subtile_affine(
     // Compare every control point with the axis-aligned rectangle actually
     // supplied to resize, rather than with a potentially sheared quadrilateral.
     let mut max_err2 = 0.0_f64;
-    for i in 0..=n {
-        let di = i as f64 / n as f64;
-        for j in 0..=n {
-            let dj = j as f64 / n as f64;
+    for i in 0..=grid_size {
+        let di = i as f64 / grid_size as f64;
+        for j in 0..=grid_size {
+            let dj = j as f64 / grid_size as f64;
             let predict_x = p00.0 + (p0n.0 - p00.0) * dj;
             let predict_y = p00.1 + (pn0.1 - p00.1) * di;
-            let actual = grid_src_pix[idx(i, j)];
+            let actual = grid_src_pixels[idx(i, j)];
             let dx = predict_x - actual.0;
             let dy = predict_y - actual.1;
             let err2 = dx * dx + dy * dy;
@@ -576,7 +593,7 @@ fn try_subtile_affine(
             }
         }
     }
-    if max_err2.sqrt() > SUBTILE_MAX_ERR_PX {
+    if max_err2.sqrt() > TILE_AFFINE_MAX_ERR_PX {
         return Ok(None);
     }
 
@@ -585,7 +602,7 @@ fn try_subtile_affine(
     // the src_x should be ~constant.
     let top_y_drift = (p00.1 - p0n.1).abs();
     let left_x_drift = (p00.0 - pn0.0).abs();
-    if top_y_drift > SUBTILE_MAX_ERR_PX || left_x_drift > SUBTILE_MAX_ERR_PX {
+    if top_y_drift > TILE_AFFINE_MAX_ERR_PX || left_x_drift > TILE_AFFINE_MAX_ERR_PX {
         return Ok(None);
     }
 
@@ -608,10 +625,10 @@ fn try_subtile_affine(
     // scalar sampler, which returns transparent fill for out-of-bounds src
     // coords. Only floating-point rounding tolerance is allowed here:
     // clamping a half-pixel halo would change the extent being resized.
-    if min_x < -WARP_EDGE_EPS
-        || min_y < -WARP_EDGE_EPS
-        || max_x > src_w + WARP_EDGE_EPS
-        || max_y > src_h + WARP_EDGE_EPS
+    if min_x < -WARP_EDGE_EPSILON_PX
+        || min_y < -WARP_EDGE_EPSILON_PX
+        || max_x > src_w + WARP_EDGE_EPSILON_PX
+        || max_y > src_h + WARP_EDGE_EPSILON_PX
     {
         return Ok(None);
     }
@@ -619,11 +636,11 @@ fn try_subtile_affine(
     let crop_left = min_x.max(0.0);
     let crop_top = min_y.max(0.0);
     let crop_right = max_x.min(src_w);
-    let crop_bot = max_y.min(src_h);
+    let crop_bottom = max_y.min(src_h);
     let crop_w = (crop_right - crop_left).max(1e-9);
-    let crop_h = (crop_bot - crop_top).max(1e-9);
+    let crop_h = (crop_bottom - crop_top).max(1e-9);
 
-    let pixels = nearest.resize(dst_w, dst_h, (crop_left, crop_top, crop_w, crop_h))?;
+    let pixels = nearest.resize(dst_width, dst_height, (crop_left, crop_top, crop_w, crop_h))?;
 
     tracing::debug!(
         max_err_px = max_err2.sqrt(),
@@ -634,8 +651,8 @@ fn try_subtile_affine(
     let mask = resample_mask_nearest(
         src.mask.as_ref(),
         (crop_left, crop_top, crop_w, crop_h),
-        dst_w,
-        dst_h,
+        dst_width,
+        dst_height,
     )?;
 
     Ok(Some(ImageData {
@@ -650,22 +667,22 @@ fn try_subtile_affine(
 
 /// Nearest-neighbor crop and resize for an in-bounds, north-up, same-CRS grid.
 #[allow(clippy::too_many_arguments)]
-fn warp_affine(
+fn warp_same_crs_nearest(
     src: &ImageData,
     nearest: NearestPixels<'_>,
     dst_crs: &Crs,
     dst_bbox: Bbox,
-    dst_w: usize,
-    dst_h: usize,
+    dst_width: usize,
+    dst_height: usize,
     src_inv: GeoTransform,
     dst_transform: GeoTransform,
 ) -> AgResult<ImageData> {
-    let (left_a, top_a) = src_inv.forward(dst_bbox.xmin, dst_bbox.ymax);
-    let (right_a, bot_a) = src_inv.forward(dst_bbox.xmax, dst_bbox.ymin);
-    let crop_left = left_a.min(right_a).max(0.0);
-    let crop_top = top_a.min(bot_a).max(0.0);
-    let crop_w = (right_a - left_a).abs();
-    let crop_h = (bot_a - top_a).abs();
+    let (left_px, top_px) = src_inv.forward(dst_bbox.xmin, dst_bbox.ymax);
+    let (right_px, bottom_px) = src_inv.forward(dst_bbox.xmax, dst_bbox.ymin);
+    let crop_left = left_px.min(right_px).max(0.0);
+    let crop_top = top_px.min(bottom_px).max(0.0);
+    let crop_w = (right_px - left_px).abs();
+    let crop_h = (bottom_px - top_px).abs();
 
     let src_h = src.pixels.height();
     let src_w = src.pixels.width();
@@ -674,21 +691,21 @@ fn warp_affine(
     }
 
     let crop_right = (crop_left + crop_w).min(src_w as f64);
-    let crop_bot = (crop_top + crop_h).min(src_h as f64);
+    let crop_bottom = (crop_top + crop_h).min(src_h as f64);
     let crop_w_clamped = (crop_right - crop_left).max(1e-9);
-    let crop_h_clamped = (crop_bot - crop_top).max(1e-9);
+    let crop_h_clamped = (crop_bottom - crop_top).max(1e-9);
 
     let pixels = nearest.resize(
-        dst_w,
-        dst_h,
+        dst_width,
+        dst_height,
         (crop_left, crop_top, crop_w_clamped, crop_h_clamped),
     )?;
 
     let mask = resample_mask_nearest(
         src.mask.as_ref(),
         (crop_left, crop_top, crop_w_clamped, crop_h_clamped),
-        dst_w,
-        dst_h,
+        dst_width,
+        dst_height,
     )?;
 
     Ok(ImageData {
@@ -737,8 +754,8 @@ impl NearestPixels<'_> {
 fn resample_mask_nearest(
     src_mask: Option<&ndarray::Array2<bool>>,
     crop: (f64, f64, f64, f64),
-    dst_w: usize,
-    dst_h: usize,
+    dst_width: usize,
+    dst_height: usize,
 ) -> AgResult<Option<ndarray::Array2<bool>>> {
     use fast_image_resize as fr;
     let Some(mask) = src_mask else {
@@ -748,7 +765,8 @@ fn resample_mask_nearest(
     let bytes: Vec<u8> = mask.iter().map(|&v| if v { 255u8 } else { 0u8 }).collect();
     let src_img = fr::images::Image::from_vec_u8(w as u32, h as u32, bytes, fr::PixelType::U8)
         .map_err(|e| AgError::Warp(format!("mask resize src: {e}")))?;
-    let mut dst_img = fr::images::Image::new(dst_w as u32, dst_h as u32, fr::PixelType::U8);
+    let mut dst_img =
+        fr::images::Image::new(dst_width as u32, dst_height as u32, fr::PixelType::U8);
     // Always nearest for masks — bilinear/cubic smudges sharp boundaries.
     let mask_opts = fr::ResizeOptions::new()
         .resize_alg(fr::ResizeAlg::Nearest)
@@ -759,7 +777,7 @@ fn resample_mask_nearest(
         .map_err(|e| AgError::Warp(format!("mask resize: {e}")))?;
     let dst_bytes = dst_img.into_vec();
     let bools: Vec<bool> = dst_bytes.iter().map(|&v| v != 0).collect();
-    let out = ndarray::Array2::from_shape_vec((dst_h, dst_w), bools)
+    let out = ndarray::Array2::from_shape_vec((dst_height, dst_width), bools)
         .map_err(|e| AgError::Warp(format!("mask reshape: {e}")))?;
     Ok(Some(out))
 }
@@ -771,8 +789,8 @@ fn resample_mask_nearest(
 fn resize_bands<T: bytemuck::Pod + Default + Send + Sync>(
     src_arr: &Array3<T>,
     pixel_type: fast_image_resize::PixelType,
-    dst_w: usize,
-    dst_h: usize,
+    dst_width: usize,
+    dst_height: usize,
     options: &fast_image_resize::ResizeOptions,
 ) -> AgResult<Array3<T>> {
     use fast_image_resize as fr;
@@ -781,8 +799,8 @@ fn resize_bands<T: bytemuck::Pod + Default + Send + Sync>(
     let bands = src_arr.shape()[0];
     let src_h = src_arr.shape()[1];
     let src_w = src_arr.shape()[2];
-    let dst_band_len = dst_w
-        .checked_mul(dst_h)
+    let dst_band_len = dst_width
+        .checked_mul(dst_height)
         .ok_or_else(|| AgError::Warp("resize destination dimensions overflow".into()))?;
     if dst_band_len == 0 {
         return Err(AgError::Warp("empty resize destination".into()));
@@ -815,8 +833,8 @@ fn resize_bands<T: bytemuck::Pod + Default + Send + Sync>(
             )
             .map_err(|e| AgError::Warp(format!("fast_image_resize src: {e}")))?;
             let mut dst_img = fr::images::Image::from_slice_u8(
-                dst_w as u32,
-                dst_h as u32,
+                dst_width as u32,
+                dst_height as u32,
                 bytemuck::cast_slice_mut(dst_band),
                 pixel_type,
             )
@@ -827,7 +845,7 @@ fn resize_bands<T: bytemuck::Pod + Default + Send + Sync>(
                 .map_err(|e| AgError::Warp(format!("fast_image_resize: {e}")))?;
             Ok(())
         })?;
-    Array3::from_shape_vec((bands, dst_h, dst_w), output)
+    Array3::from_shape_vec((bands, dst_height, dst_width), output)
         .map_err(|e| AgError::Warp(format!("resize output reshape: {e}")))
 }
 
@@ -1431,7 +1449,7 @@ mod tests {
 
         // Dst bbox in EPSG:3857 covering roughly lon −1°..15°, lat 0°..9°.
         // This deliberately extends outside the source image on both x-edges,
-        // forcing try_subtile_affine to return None (out-of-bounds guard).
+        // forcing try_tile_affine to return None (out-of-bounds guard).
         //   lon −1° ≈ −111_195 m,  lon 15° ≈ 1_669_792 m
         //   lat  0° = 0 m,          lat  9° ≈ 1_003_750 m
         let dst_bbox = Bbox::new(-111_195.0, 0.0, 1_669_792.0, 1_003_750.0);
@@ -1510,7 +1528,7 @@ mod tests {
         //
         // The dst bbox is the proper EPSG:3857 rectangle for lon 1–7°, lat 1–7°
         // (a strict subset of the source), so every grid corner projects back
-        // inside the 16×8 source pixel space and `try_subtile_affine` *would*
+        // inside the 16×8 source pixel space and `try_tile_affine` *would*
         // return Some(…) for other resamplers — but Mode bypasses it.
         //
         // lon 1° in EPSG:3857 ≈    111 319 m

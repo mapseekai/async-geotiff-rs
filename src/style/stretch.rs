@@ -12,11 +12,11 @@ pub(crate) enum Transfer {
 }
 
 impl Transfer {
-    pub(crate) fn apply(&self, x: f64, transparent: bool) -> Option<f64> {
+    pub(crate) fn apply(&self, x: f64, mask_out_of_range: bool) -> Option<f64> {
         match self {
             Self::Empty => None,
             Self::Range(lo, hi) => {
-                if transparent && (x < *lo || x > *hi) {
+                if mask_out_of_range && (x < *lo || x > *hi) {
                     return None;
                 }
                 Some(if lo == hi && x == *lo {
@@ -28,7 +28,7 @@ impl Transfer {
             Self::Curve(points) => {
                 let first = points[0];
                 let last = points[points.len() - 1];
-                if transparent && (x < first.0 || x > last.0) {
+                if mask_out_of_range && (x < first.0 || x > last.0) {
                     return None;
                 }
                 if x <= first.0 {
@@ -55,16 +55,16 @@ pub(crate) enum Stretch {
 }
 
 impl Stretch {
-    pub(crate) fn parse(v: &Value, channels: usize) -> Self {
+    pub(crate) fn parse(value: &Value, channel_count: usize) -> Self {
         let pair = |p: &Value| {
             (
                 p[0].as_f64().expect("validated number"),
                 p[1].as_f64().expect("validated number"),
             )
         };
-        let mut transfers = match v["method"].as_str().unwrap_or("none") {
+        let mut transfers = match value["method"].as_str().unwrap_or("none") {
             "none" => vec![Transfer::Range(0., 255.)],
-            "linear" => v["rescale"]
+            "linear" => value["rescale"]
                 .as_array()
                 .expect("validated ranges")
                 .iter()
@@ -73,7 +73,7 @@ impl Stretch {
                     Transfer::Range(a, b)
                 })
                 .collect(),
-            "curve" => v["curves"]
+            "curve" => value["curves"]
                 .as_array()
                 .expect("validated curves")
                 .iter()
@@ -89,15 +89,17 @@ impl Stretch {
                 .collect(),
             "minmax" => return Self::MinMax,
             "percentile" => {
-                let (a, b) = pair(&v["percentiles"]);
+                let (a, b) = pair(&value["percentiles"]);
                 return Self::Percentile([a, b]);
             }
-            "stddev" => return Self::StdDev(v["stddev"].as_f64().expect("validated deviation")),
+            "stddev" => {
+                return Self::StdDev(value["stddev"].as_f64().expect("validated deviation"))
+            }
             "histogram_equalization" => return Self::Histogram,
             _ => unreachable!("SDK-validated stretch"),
         };
         if transfers.len() == 1 {
-            transfers.resize(channels, transfers[0].clone());
+            transfers.resize(channel_count, transfers[0].clone());
         }
         Self::Resolved(transfers)
     }

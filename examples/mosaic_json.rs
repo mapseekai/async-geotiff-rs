@@ -32,9 +32,9 @@ const SAMPLE: &str = r#"{
 
 /// Decode a quadkey string back to its `(z, x, y)` tile coordinates so we
 /// can request a tile we know the sample indexes.
-fn quadkey_to_tile(qk: &str) -> (u8, u32, u32) {
+fn quadkey_to_tile(quadkey: &str) -> (u8, u32, u32) {
     let (mut x, mut y) = (0u32, 0u32);
-    for ch in qk.chars() {
+    for ch in quadkey.chars() {
         x <<= 1;
         y <<= 1;
         match ch {
@@ -48,7 +48,7 @@ fn quadkey_to_tile(qk: &str) -> (u8, u32, u32) {
             _ => panic!("invalid quadkey digit {ch:?}"),
         }
     }
-    (qk.len() as u8, x, y)
+    (quadkey.len() as u8, x, y)
 }
 
 #[tokio::main]

@@ -13,8 +13,8 @@ impl Crs {
     }
 
     /// Store a CRS definition; transformation construction performs validation.
-    pub fn new(s: impl Into<String>) -> Self {
-        Self(s.into())
+    pub fn new(definition: impl Into<String>) -> Self {
+        Self(definition.into())
     }
 
     /// Borrow the original CRS identifier or definition.

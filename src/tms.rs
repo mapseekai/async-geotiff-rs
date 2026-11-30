@@ -23,8 +23,8 @@ impl TileMatrixSet {
     }
 
     /// Parse a canonical or all-lowercase name, rejecting unknown matrix sets.
-    pub fn parse_name(s: &str) -> AgResult<Self> {
-        match s {
+    pub fn parse_name(name: &str) -> AgResult<Self> {
+        match name {
             "WebMercatorQuad" | "webmercatorquad" => Ok(Self::WebMercatorQuad),
             "WorldCRS84Quad" | "worldcrs84quad" => Ok(Self::WorldCrs84Quad),
             other => Err(AgError::UnknownTms(other.into())),

@@ -114,11 +114,11 @@ async fn sample_size_integer_valued_float_is_not_ignored() {
     );
     let tiler = Tiler::new(reader);
     let mut outputs = Vec::new();
-    for sample in ["1", "1.0", "q3"] {
-        let query_input = sample == "q3";
-        let sample = if query_input { "1" } else { sample };
-        let style=TileStyle::from_json(&format!(r#"{{"version":"3.0","extensions":["https://mapseekai.github.io/raster-style/extensions/raster/tile/v1.0.0/schema.json"],"renderer":{{"type":"gray","bidx":[2]}},"stretch":{{"method":"minmax"}},"statistics":{{"scope":"dataset","accuracy":"sample","sample_size":{sample}}},"raster:tile":{{"tilesize":64}}}}"#)).unwrap();
-        let style = if query_input {
+    for input_case in ["1", "1.0", "q3"] {
+        let is_query_input = input_case == "q3";
+        let sample_size_str = if is_query_input { "1" } else { input_case };
+        let style=TileStyle::from_json(&format!(r#"{{"version":"3.0","extensions":["https://mapseekai.github.io/raster-style/extensions/raster/tile/v1.0.0/schema.json"],"renderer":{{"type":"gray","bidx":[2]}},"stretch":{{"method":"minmax"}},"statistics":{{"scope":"dataset","accuracy":"sample","sample_size":{sample_size_str}}},"raster:tile":{{"tilesize":64}}}}"#)).unwrap();
+        let style = if is_query_input {
             let sdk =
                 async_geotiff::style::RasterStyle::from_json(style.raster_style_json()).unwrap();
             TileStyle::from_raster_query(&raster_style::encode_query(&sdk).unwrap()).unwrap()

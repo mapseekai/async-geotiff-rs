@@ -19,7 +19,7 @@ use ndarray::Array3;
 ///
 /// All three variants exist regardless of cargo features so public APIs can
 /// carry a requested format explicitly. Requests for formats whose feature is
-/// disabled fail via [`TileFormat::ensure_available`] or [`encode`].
+/// disabled fail via [`TileFormat::check_available`] or [`encode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TileFormat {
     /// Lossless RGBA PNG, available in every build.
@@ -70,7 +70,7 @@ impl TileFormat {
 
     /// Return an error before doing tile work when the requested encoder is
     /// not present in this build.
-    pub fn ensure_available(&self) -> AgResult<()> {
+    pub fn check_available(&self) -> AgResult<()> {
         match self.feature_name() {
             Some(feature) if !self.is_available() => Err(AgError::UnsupportedPixel(format!(
                 "{feature} output requires building with the \"{feature}\" feature"
@@ -92,7 +92,7 @@ const JPEG_QUALITY: u8 = 75;
 /// Returns [`AgError::UnsupportedPixel`] for a channel count other than four or
 /// a disabled output format. Encoder failures return [`AgError::Encode`].
 pub fn encode(rgba: &Array3<u8>, format: TileFormat) -> AgResult<Bytes> {
-    format.ensure_available()?;
+    format.check_available()?;
     match format {
         TileFormat::Png => encode_png(rgba),
         TileFormat::Webp => encode_webp(rgba),

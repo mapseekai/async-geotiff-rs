@@ -5,7 +5,7 @@ use crate::error::{AgError, AgResult};
 /// 256-entry RGBA lookup table.
 pub type Lut = [[u8; 4]; 256];
 
-const BUILTINS: &[(&str, &colorous::Gradient)] = &[
+const COLOROUS_GRADIENTS: &[(&str, &colorous::Gradient)] = &[
     ("viridis", &colorous::VIRIDIS),
     ("magma", &colorous::MAGMA),
     ("inferno", &colorous::INFERNO),
@@ -30,7 +30,7 @@ const TERRAIN_STOPS: &[(f64, [f64; 4])] = &[
 ///
 /// Supports viridis, magma, inferno, plasma, cividis, turbo, greys and terrain.
 /// Unknown names return [`AgError::UnknownColormap`].
-pub fn builtin_lut(name: &str) -> AgResult<Lut> {
+pub fn build_builtin_lut(name: &str) -> AgResult<Lut> {
     if name.eq_ignore_ascii_case("terrain") {
         return Ok(std::array::from_fn(|i| {
             let t = i as f64 / 255.0;
@@ -41,7 +41,7 @@ pub fn builtin_lut(name: &str) -> AgResult<Lut> {
             std::array::from_fn(|c| ((a[c] * (1.0 - mix) + b[c] * mix) * 255.0) as u8)
         }));
     }
-    let g = BUILTINS
+    let g = COLOROUS_GRADIENTS
         .iter()
         .find(|(n, _)| n.eq_ignore_ascii_case(name))
         .map(|(_, g)| *g)
@@ -60,7 +60,7 @@ mod tests {
 
     #[test]
     fn viridis_endpoints_are_purple_yellow() {
-        let lut = builtin_lut("viridis").unwrap();
+        let lut = build_builtin_lut("viridis").unwrap();
         let [r0, g0, _, _] = lut[0];
         let [r255, g255, _, _] = lut[255];
         assert!(r0 < 100 && g0 < 40);
@@ -69,12 +69,12 @@ mod tests {
 
     #[test]
     fn unknown_colormap_errors() {
-        assert!(builtin_lut("not-a-thing").is_err());
+        assert!(build_builtin_lut("not-a-thing").is_err());
     }
 
     #[test]
     fn terrain_low_is_blue_high_is_white() {
-        let lut = builtin_lut("terrain").unwrap();
+        let lut = build_builtin_lut("terrain").unwrap();
         let [r0, g0, b0, a0] = lut[0];
         // Low end is deep blue-ish: blue channel dominant, opaque.
         assert!(b0 > 120 && b0 > r0 && b0 > g0, "low={:?}", [r0, g0, b0]);
@@ -91,8 +91,8 @@ mod tests {
     #[test]
     fn terrain_is_case_insensitive() {
         assert_eq!(
-            builtin_lut("Terrain").unwrap(),
-            builtin_lut("terrain").unwrap()
+            build_builtin_lut("Terrain").unwrap(),
+            build_builtin_lut("terrain").unwrap()
         );
     }
 }

@@ -4,7 +4,7 @@
 //! `<Item name="OFFSET" sample="0">0</Item>`. Bands without metadata default
 //! to identity `(1.0, 0.0)`.
 
-fn items(xml: &str) -> Vec<(String, usize, String)> {
+fn parse_xml_items(xml: &str) -> Vec<(String, usize, String)> {
     use quick_xml::events::Event;
 
     let mut reader = quick_xml::Reader::from_str(xml);
@@ -74,16 +74,16 @@ impl ScaleOffset {
     }
 }
 
-/// Returns `bands` entries, identity where absent.
-pub fn parse_scale_offset(gdal_metadata: Option<&str>, bands: usize) -> Vec<ScaleOffset> {
-    let parsed = gdal_metadata.map(items).unwrap_or_default();
+/// Returns `band_count` entries, identity where absent.
+pub fn parse_scale_offset(gdal_metadata: Option<&str>, band_count: usize) -> Vec<ScaleOffset> {
+    let parsed = gdal_metadata.map(parse_xml_items).unwrap_or_default();
     let get = |name: &str, b: usize| -> Option<f64> {
         parsed
             .iter()
             .find(|(n, s, _)| n == name && *s == b)
             .and_then(|(_, _, v)| v.parse::<f64>().ok())
     };
-    (0..bands)
+    (0..band_count)
         .map(|b| ScaleOffset {
             scale: get("SCALE", b).unwrap_or(1.0),
             offset: get("OFFSET", b).unwrap_or(0.0),

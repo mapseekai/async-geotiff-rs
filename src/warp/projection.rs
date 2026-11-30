@@ -8,7 +8,7 @@
 //! hit, non-trivial on subsequent ones. For a tile server every cross-CRS
 //! tile would pay that cost twice (bbox reprojection + warp grid).
 //!
-//! `with_cached` keeps a `thread_local!` map of `(src, dst) → Projector`
+//! `with_cached_projector` keeps a `thread_local!` map of `(src, dst) → Projector`
 //! and reuses entries within the same blocking-pool worker thread. Tokio's
 //! blocking pool reuses threads up to `max_blocking_threads`, so cache hit
 //! rate is high after warm-up. This is the Rust-side analogue of the
@@ -42,8 +42,8 @@ impl Projector {
     }
 
     /// Convert in place a batch of `(x, y)` points.
-    pub fn convert(&self, pts: &mut [(f64, f64)]) -> AgResult<()> {
-        self.inner.convert_array(pts).map(|_| ()).map_err(|e| {
+    pub fn convert(&self, points: &mut [(f64, f64)]) -> AgResult<()> {
+        self.inner.convert_array(points).map(|_| ()).map_err(|e| {
             let msg = e.to_string();
             let lower = msg.to_ascii_lowercase();
             // PROJ reports "Point outside of projection domain" (and
@@ -89,7 +89,7 @@ thread_local! {
 /// MUST be called inside `tokio::task::spawn_blocking` (or any synchronous
 /// thread context) — `Proj` is `!Send`, so callers cannot hold the
 /// projector across `.await` points.
-pub fn with_cached<R>(
+pub fn with_cached_projector<R>(
     src: &Crs,
     dst: &Crs,
     f: impl FnOnce(&Projector) -> AgResult<R>,
@@ -122,8 +122,8 @@ pub fn with_cached<R>(
 /// common `EPSG:4326 ↔ EPSG:3857` pair, dispatches to a closed-form formula
 /// (`crate::warp::mercator`) and skips PROJ entirely — saves ~150-300 µs per
 /// cross-CRS XYZ tile on a 33×33 control grid. All other CRS pairs go
-/// through `with_cached` → PROJ.
-pub fn convert_batch(src: &Crs, dst: &Crs, pts: &mut [(f64, f64)]) -> AgResult<()> {
+/// through `with_cached_projector` → PROJ.
+pub fn convert_batch(src: &Crs, dst: &Crs, points: &mut [(f64, f64)]) -> AgResult<()> {
     // Identity: same CRS is a no-op. Lets the generic grid path serve
     // same-CRS boundary tiles (where warp_affine would stretch a clamped
     // crop) without paying a PROJ pipeline build.
@@ -131,20 +131,20 @@ pub fn convert_batch(src: &Crs, dst: &Crs, pts: &mut [(f64, f64)]) -> AgResult<(
         return Ok(());
     }
     if is_epsg(src, 4326) && is_epsg(dst, 3857) {
-        crate::warp::mercator::lonlat_to_mercator(pts);
+        crate::warp::mercator::lonlat_to_mercator(points);
         return Ok(());
     }
     if is_epsg(src, 3857) && is_epsg(dst, 4326) {
-        crate::warp::mercator::mercator_to_lonlat(pts);
+        crate::warp::mercator::mercator_to_lonlat(points);
         return Ok(());
     }
     #[cfg(feature = "proj")]
     {
-        with_cached(src, dst, |p| p.convert(pts))
+        with_cached_projector(src, dst, |p| p.convert(points))
     }
     #[cfg(not(feature = "proj"))]
     {
-        let _ = (src, dst, pts);
+        let _ = (src, dst, points);
         Err(AgError::Warp(
             "non-Mercator CRS conversion requested but crate built without `proj`".into(),
         ))
@@ -171,8 +171,8 @@ pub(crate) fn is_epsg(crs: &Crs, code: u32) -> bool {
 /// interior latitude extremum and the full longitude range.
 pub(crate) fn reproject_boundary(
     corners: [(f64, f64); 4],
-    from: &Crs,
-    to: &Crs,
+    src: &Crs,
+    dst: &Crs,
 ) -> AgResult<crate::bounds::Bbox> {
     let mut points = Vec::with_capacity(256);
     for edge in 0..4 {
@@ -183,7 +183,7 @@ pub(crate) fn reproject_boundary(
             points.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
         }
     }
-    convert_batch_partial(from, to, &mut points)?;
+    convert_batch_partial(src, dst, &mut points)?;
     let mut bounds = crate::bounds::Bbox::new(
         f64::INFINITY,
         f64::INFINITY,
@@ -204,15 +204,15 @@ pub(crate) fn reproject_boundary(
             "boundary has no projectable points".into(),
         ));
     }
-    if is_epsg(to, 4326) && from != to {
-        include_enclosed_poles(&corners, from, to, &mut bounds)?;
+    if is_epsg(dst, 4326) && src != dst {
+        include_enclosed_poles(&corners, src, dst, &mut bounds)?;
     }
     Ok(bounds)
 }
 
 fn include_enclosed_poles(
     corners: &[(f64, f64); 4],
-    from: &Crs,
+    src: &Crs,
     geographic: &Crs,
     bounds: &mut crate::bounds::Bbox,
 ) -> AgResult<()> {
@@ -229,7 +229,7 @@ fn include_enclosed_poles(
         (180.0, 90.0),
         (-90.0, 90.0),
     ];
-    convert_batch_partial(geographic, from, &mut poles)?;
+    convert_batch_partial(geographic, src, &mut poles)?;
     for (meridians, latitude) in poles.chunks_exact(4).zip([-90.0, 90.0]) {
         let pole = meridians[0];
         let tolerance = 32.0 * f64::EPSILON * pole.0.abs().max(pole.1.abs()).max(1.0);
@@ -287,17 +287,17 @@ fn quadrilateral_contains(corners: &[(f64, f64); 4], point: (f64, f64)) -> bool 
 /// through unchanged. Retry original inputs because a failed batch may have
 /// partially mutated its output.
 pub(crate) fn convert_batch_partial(
-    from: &Crs,
-    to: &Crs,
+    src: &Crs,
+    dst: &Crs,
     points: &mut [(f64, f64)],
 ) -> AgResult<()> {
     let original = points.to_vec();
-    match convert_batch(from, to, points) {
+    match convert_batch(src, dst, points) {
         Ok(()) => Ok(()),
         Err(AgError::ProjectionDomain(_)) => {
             for (output, input) in points.iter_mut().zip(original) {
                 *output = input;
-                match convert_batch(from, to, std::slice::from_mut(output)) {
+                match convert_batch(src, dst, std::slice::from_mut(output)) {
                     Ok(()) => {}
                     Err(AgError::ProjectionDomain(_)) => *output = (f64::NAN, f64::NAN),
                     Err(e) => return Err(e),
@@ -311,7 +311,7 @@ pub(crate) fn convert_batch_partial(
 
 #[cfg(not(feature = "proj"))]
 /// Return an unsupported-feature error; cached PROJ transforms require `proj`.
-pub fn with_cached<R>(
+pub fn with_cached_projector<R>(
     _src: &Crs,
     _dst: &Crs,
     _f: impl FnOnce(&Projector) -> AgResult<R>,
@@ -332,7 +332,7 @@ impl Projector {
         Err(AgError::Warp("crate built without `proj` feature".into()))
     }
     /// Return an unsupported-feature error because PROJ is unavailable.
-    pub fn convert(&self, _pts: &mut [(f64, f64)]) -> AgResult<()> {
+    pub fn convert(&self, _points: &mut [(f64, f64)]) -> AgResult<()> {
         Err(AgError::Warp("crate built without `proj` feature".into()))
     }
 }
@@ -347,17 +347,17 @@ mod tests {
         PROJ_CACHE.with(|cell| cell.borrow_mut().clear());
         let from = Crs::epsg(4326);
         let to = Crs::epsg(32601);
-        let weak = with_cached(&from, &to, |_| {
+        let weak = with_cached_projector(&from, &to, |_| {
             Ok(PROJ_CACHE.with(|cell| Rc::downgrade(&cell.borrow()[&(from.clone(), to.clone())])))
         })
         .unwrap();
-        with_cached(&from, &to, |projector| {
+        with_cached_projector(&from, &to, |projector| {
             assert!(std::ptr::eq(
                 projector,
                 Rc::as_ptr(&weak.upgrade().unwrap())
             ));
             for zone in 2..=PROJ_CACHE_CAPACITY as u32 + 2 {
-                with_cached(&from, &Crs::epsg(32600 + zone), |_| Ok(()))?;
+                with_cached_projector(&from, &Crs::epsg(32600 + zone), |_| Ok(()))?;
             }
             assert_eq!(
                 PROJ_CACHE.with(|cell| cell.borrow().len()),
@@ -371,7 +371,7 @@ mod tests {
         .unwrap();
         PROJ_CACHE.with(|cell| cell.borrow_mut().clear());
         assert!(weak.upgrade().is_none());
-        let error = with_cached(&from, &Crs::new("invalid CRS"), |_| Ok(()));
+        let error = with_cached_projector(&from, &Crs::new("invalid CRS"), |_| Ok(()));
         assert!(error.is_err());
         assert_eq!(PROJ_CACHE.with(|cell| cell.borrow().len()), 0);
     }

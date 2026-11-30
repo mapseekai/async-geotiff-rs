@@ -25,7 +25,7 @@ impl Decoder for BoundedDecoder {
         bits: u16,
         _lerc_parameters: Option<&[u32]>,
     ) -> AsyncTiffResult<Vec<u8>> {
-        let expected = u64::from(self.dimensions[0])
+        let expected_bytes = u64::from(self.dimensions[0])
             .checked_mul(u64::from(self.dimensions[1]))
             .and_then(|n| n.checked_mul(u64::from(samples)))
             .and_then(|n| n.checked_mul(u64::from(bits)))
@@ -34,27 +34,27 @@ impl Decoder for BoundedDecoder {
             .ok_or_else(|| AsyncTiffError::General("invalid decoded tile size".into()))?;
         let decoded = match self.compression {
             Compression::None => {
-                if buffer.len() != expected {
-                    return Err(size_error(expected, buffer.len()));
+                if buffer.len() != expected_bytes {
+                    return Err(size_error(expected_bytes, buffer.len()));
                 }
                 buffer.to_vec()
             }
             Compression::Deflate | Compression::OldDeflate => bounded_read(
                 flate2::bufread::ZlibDecoder::new(Cursor::new(buffer)),
-                expected,
+                expected_bytes,
             )?,
             Compression::ZSTD => {
                 // Single-pass decoding uses the caller's output as history;
                 // unlike streaming, it does not allocate the advertised window.
                 // A legal frame can advertise a window larger than this tile.
-                let mut output = output_buffer(expected)?;
-                output.resize(expected, 0);
+                let mut output = output_buffer(expected_bytes)?;
+                output.resize(expected_bytes, 0);
                 let written = zstd::bulk::Decompressor::new()?
                     .decompress_to_buffer(&buffer, output.as_mut_slice())?;
                 output.truncate(written);
                 output
             }
-            Compression::LZW => decode_lzw(&buffer, expected)?,
+            Compression::LZW => decode_lzw(&buffer, expected_bytes)?,
             Compression::ModernJPEG => {
                 let mut tile_reader = Cursor::new(buffer);
                 let reader: Box<dyn Read + '_> = match jpeg_tables {
@@ -68,7 +68,7 @@ impl Decoder for BoundedDecoder {
                     None => Box::new(tile_reader),
                 };
                 let mut decoder = jpeg_decoder::Decoder::new(reader);
-                decoder.set_max_decoding_buffer_size(expected);
+                decoder.set_max_decoding_buffer_size(expected_bytes);
                 decoder.set_color_transform(match photometric {
                     PhotometricInterpretation::RGB => jpeg_decoder::ColorTransform::RGB,
                     PhotometricInterpretation::WhiteIsZero
@@ -90,11 +90,11 @@ impl Decoder for BoundedDecoder {
                 let info = decoder
                     .info()
                     .ok_or_else(|| AsyncTiffError::General("missing JPEG frame".into()))?;
-                let actual = usize::from(info.width)
+                let actual_bytes = usize::from(info.width)
                     .checked_mul(usize::from(info.height))
                     .and_then(|n| n.checked_mul(info.pixel_format.pixel_bytes()));
                 if [u32::from(info.width), u32::from(info.height)] != self.dimensions
-                    || actual != Some(expected)
+                    || actual_bytes != Some(expected_bytes)
                 {
                     return Err(AsyncTiffError::General(
                         "JPEG frame does not match TIFF tile dimensions and samples".into(),
@@ -108,21 +108,21 @@ impl Decoder for BoundedDecoder {
                 )))
             }
         };
-        if decoded.len() != expected {
-            return Err(size_error(expected, decoded.len()));
+        if decoded.len() != expected_bytes {
+            return Err(size_error(expected_bytes, decoded.len()));
         }
         Ok(decoded)
     }
 }
 
-fn size_error(expected: usize, actual: usize) -> AsyncTiffError {
+fn size_error(expected_bytes: usize, actual_bytes: usize) -> AsyncTiffError {
     AsyncTiffError::General(format!(
-        "decoded tile size {actual} differs from declared {expected}"
+        "decoded tile size {actual_bytes} differs from declared {expected_bytes}"
     ))
 }
 
-fn output_buffer(expected: usize) -> AsyncTiffResult<Vec<u8>> {
-    let limit = expected
+fn output_buffer(expected_bytes: usize) -> AsyncTiffResult<Vec<u8>> {
+    let limit = expected_bytes
         .checked_add(1)
         .ok_or_else(|| AsyncTiffError::General("decoded tile size overflow".into()))?;
     let mut output = Vec::new();
@@ -132,23 +132,25 @@ fn output_buffer(expected: usize) -> AsyncTiffResult<Vec<u8>> {
     Ok(output)
 }
 
-fn bounded_read(reader: impl Read, expected: usize) -> AsyncTiffResult<Vec<u8>> {
-    let mut output = output_buffer(expected)?;
-    reader.take(expected as u64 + 1).read_to_end(&mut output)?;
+fn bounded_read(reader: impl Read, expected_bytes: usize) -> AsyncTiffResult<Vec<u8>> {
+    let mut output = output_buffer(expected_bytes)?;
+    reader
+        .take(expected_bytes as u64 + 1)
+        .read_to_end(&mut output)?;
     Ok(output)
 }
 
-fn decode_lzw(buffer: &[u8], expected: usize) -> AsyncTiffResult<Vec<u8>> {
-    let mut output = output_buffer(expected)?;
-    output.resize(expected + 1, 0);
+fn decode_lzw(buffer: &[u8], expected_bytes: usize) -> AsyncTiffResult<Vec<u8>> {
+    let mut output = output_buffer(expected_bytes)?;
+    output.resize(expected_bytes + 1, 0);
     let mut decoder = weezl::decode::Decoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8);
     let (mut input_pos, mut output_pos) = (0, 0);
     loop {
         let result = decoder.decode_bytes(&buffer[input_pos..], &mut output[output_pos..]);
         input_pos += result.consumed_in;
         output_pos += result.consumed_out;
-        if output_pos > expected {
-            return Err(size_error(expected, output_pos));
+        if output_pos > expected_bytes {
+            return Err(size_error(expected_bytes, output_pos));
         }
         match result.status {
             Ok(weezl::LzwStatus::Done) => {
@@ -167,7 +169,7 @@ fn decode_lzw(buffer: &[u8], expected: usize) -> AsyncTiffResult<Vec<u8>> {
 
 /// Decode one fetched native tile under its declared dimension/output bound.
 /// Callers reserve working bytes and hold their CPU permit around this call.
-pub(crate) fn decode_one(tile: Tile, dimensions: [u32; 2]) -> AgResult<Array> {
+pub(crate) fn decode_tile(tile: Tile, dimensions: [u32; 2]) -> AgResult<Array> {
     let compression = tile.compression_method();
     let mut registry = DecoderRegistry::empty();
     registry.as_mut().insert(

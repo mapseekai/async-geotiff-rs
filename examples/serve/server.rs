@@ -23,10 +23,10 @@ use async_geotiff::io::{BlockCache, BlockCacheStats, CogReader, ReaderConfig};
 use async_geotiff::mosaic::StacSource;
 use async_geotiff::mosaic::{MosaicJsonSource, MosaicTiler};
 use async_geotiff::request::{RequestLimiter, RequestOptions};
-use async_geotiff::resource::WorkBudget;
 use async_geotiff::style::{TileFormat, TileStyle};
 use async_geotiff::tiler::Tiler;
 use async_geotiff::tms::{TileCoord, TileMatrixSet};
+use async_geotiff::work_budget::WorkBudget;
 use async_geotiff::CpuLimiter;
 
 const MAX_DATA_RESPONSE_BYTES: u64 = 32 << 20;
@@ -158,19 +158,19 @@ pub enum Mosaic {
 }
 
 impl Mosaic {
-    fn with_request_limiter(self, requests: RequestLimiter) -> Self {
+    fn with_request_limiter(self, request_limiter: RequestLimiter) -> Self {
         match self {
             Self::Json(tiler) => Self::Json(Arc::new(
-                tiler.as_ref().clone().with_request_limiter(requests),
+                tiler.as_ref().clone().with_request_limiter(request_limiter),
             )),
             #[cfg(feature = "stac")]
             Self::Stac(tiler) => Self::Stac(Arc::new(
-                tiler.as_ref().clone().with_request_limiter(requests),
+                tiler.as_ref().clone().with_request_limiter(request_limiter),
             )),
         }
     }
 
-    async fn tile(
+    async fn tile_with_options(
         &self,
         coord: TileCoord,
         style: &TileStyle,
@@ -203,7 +203,7 @@ pub struct AppState {
     prefetch_ring: u8,
     slow_tile_ms: Option<u64>,
     request_slots: Arc<tokio::sync::Semaphore>,
-    requests: RequestLimiter,
+    request_limiter: RequestLimiter,
     request_timeout: Duration,
     // Independent from tile admission: admitted tiles fetch this origin.
     data_slots: Arc<tokio::sync::Semaphore>,
@@ -241,7 +241,7 @@ impl AppState {
             prefetch_ring: ReaderConfig::default().prefetch_ring,
             slow_tile_ms: None,
             request_slots: Arc::new(tokio::sync::Semaphore::new(64)),
-            requests,
+            request_limiter: requests,
             request_timeout: Duration::from_secs(30),
             data_slots: Arc::new(tokio::sync::Semaphore::new(64)),
             data_budget: WorkBudget::new(MAX_DATA_BUFFER_BYTES),
@@ -253,19 +253,19 @@ impl AppState {
         self.request_slots = Arc::new(tokio::sync::Semaphore::new(
             max_in_flight.clamp(1, tokio::sync::Semaphore::MAX_PERMITS),
         ));
-        self.requests = RequestLimiter::new(max_in_flight);
+        self.request_limiter = RequestLimiter::new(max_in_flight);
         self.request_timeout = timeout;
         self.default_tiler = self.default_tiler.map(|tiler| {
             Arc::new(
                 tiler
                     .as_ref()
                     .clone()
-                    .with_request_limiter(self.requests.clone()),
+                    .with_request_limiter(self.request_limiter.clone()),
             )
         });
         self.mosaic = self
             .mosaic
-            .map(|mosaic| mosaic.with_request_limiter(self.requests.clone()));
+            .map(|mosaic| mosaic.with_request_limiter(self.request_limiter.clone()));
         // Any previously opened dataset must pick up the new request settings.
         self.tilers.invalidate_all();
         self
@@ -289,13 +289,13 @@ impl AppState {
 
     /// Attach a MosaicJSON-backed mosaic, exposed at `/mosaic/tiles/...`.
     pub fn with_mosaic(mut self, mosaic: Arc<MosaicTiler<MosaicJsonSource>>) -> Self {
-        self.mosaic = Some(Mosaic::Json(mosaic).with_request_limiter(self.requests.clone()));
+        self.mosaic = Some(Mosaic::Json(mosaic).with_request_limiter(self.request_limiter.clone()));
         self
     }
 
     #[cfg(feature = "stac")]
     pub fn with_stac_mosaic(mut self, mosaic: Arc<MosaicTiler<StacSource>>) -> Self {
-        self.mosaic = Some(Mosaic::Stac(mosaic).with_request_limiter(self.requests.clone()));
+        self.mosaic = Some(Mosaic::Stac(mosaic).with_request_limiter(self.request_limiter.clone()));
         self
     }
 
@@ -319,7 +319,8 @@ impl AppState {
                         .await?;
                     // `Tiler::new` inherits the shared CPU limiter from its reader.
                     Ok(Arc::new(
-                        Tiler::new(Arc::new(reader)).with_request_limiter(self.requests.clone()),
+                        Tiler::new(Arc::new(reader))
+                            .with_request_limiter(self.request_limiter.clone()),
                     ))
                 })
                 .await;
@@ -405,12 +406,14 @@ async fn request_admission(
 
 pub async fn tile_handler(
     State(state): State<AppState>,
-    Path((tms, z, x, ye)): Path<(String, u8, u32, String)>,
+    Path((tms_param, z, x, y_with_ext)): Path<(String, u8, u32, String)>,
     Query(params): Query<Vec<(String, String)>>,
     RawQuery(raw): RawQuery,
 ) -> Response {
     let mut timer = StageTimer::new("tile");
-    let (y_str, ext) = ye.split_once('.').unwrap_or((ye.as_str(), "png"));
+    let (y_str, ext) = y_with_ext
+        .split_once('.')
+        .unwrap_or((y_with_ext.as_str(), "png"));
     let path_format = match tile_format_from_extension(ext) {
         Ok(format) => format,
         Err(e) => return error_response(e),
@@ -420,13 +423,13 @@ pub async fn tile_handler(
         Err(_) => return with_cors((StatusCode::BAD_REQUEST, "bad y").into_response()),
     };
 
-    let tile_matrix_set = match tms.parse::<TileMatrixSet>() {
+    let tile_matrix_set = match tms_param.parse::<TileMatrixSet>() {
         Ok(k) => k,
         Err(_) => {
             return with_cors(
                 (
                     StatusCode::UNPROCESSABLE_ENTITY,
-                    format!("unknown TMS: {tms}"),
+                    format!("unknown TMS: {tms_param}"),
                 )
                     .into_response(),
             )
@@ -447,7 +450,7 @@ pub async fn tile_handler(
     #[cfg(feature = "perf-tracing")]
     let span = tile_trace_span(TileTraceFields {
         route: "tile",
-        tms: &tms,
+        tms: &tms_param,
         tile_matrix_set,
         z,
         x,
@@ -520,7 +523,7 @@ pub async fn tile_handler(
 /// `pixel_selection` and `stage`; the SDK validates both fields.
 pub async fn mosaic_tile_handler(
     State(state): State<AppState>,
-    Path((tms, z, x, ye)): Path<(String, u8, u32, String)>,
+    Path((tms_param, z, x, y_with_ext)): Path<(String, u8, u32, String)>,
     RawQuery(raw): RawQuery,
 ) -> Response {
     let mut timer = StageTimer::new("mosaic_tile");
@@ -534,7 +537,9 @@ pub async fn mosaic_tile_handler(
         );
     };
 
-    let (y_str, ext) = ye.split_once('.').unwrap_or((ye.as_str(), "png"));
+    let (y_str, ext) = y_with_ext
+        .split_once('.')
+        .unwrap_or((y_with_ext.as_str(), "png"));
     let path_format = match tile_format_from_extension(ext) {
         Ok(format) => format,
         Err(e) => return error_response(e),
@@ -544,13 +549,13 @@ pub async fn mosaic_tile_handler(
         Err(_) => return with_cors((StatusCode::BAD_REQUEST, "bad y").into_response()),
     };
 
-    let tile_matrix_set = match tms.parse::<TileMatrixSet>() {
+    let tile_matrix_set = match tms_param.parse::<TileMatrixSet>() {
         Ok(k) => k,
         Err(_) => {
             return with_cors(
                 (
                     StatusCode::UNPROCESSABLE_ENTITY,
-                    format!("unknown TMS: {tms}"),
+                    format!("unknown TMS: {tms_param}"),
                 )
                     .into_response(),
             )
@@ -566,7 +571,7 @@ pub async fn mosaic_tile_handler(
     #[cfg(feature = "perf-tracing")]
     let span = tile_trace_span(TileTraceFields {
         route: "mosaic_tile",
-        tms: &tms,
+        tms: &tms_param,
         tile_matrix_set,
         z,
         x,
@@ -578,7 +583,7 @@ pub async fn mosaic_tile_handler(
     let span = tracing::Span::none();
     async move {
         let result = mosaic
-            .tile(
+            .tile_with_options(
                 TileCoord {
                     tms: tile_matrix_set,
                     z,
@@ -637,7 +642,7 @@ fn tile_format_from_extension(ext: &str) -> AgResult<TileFormat> {
             )))
         }
     };
-    format.ensure_available()?;
+    format.check_available()?;
     Ok(format)
 }
 
@@ -780,33 +785,33 @@ pub async fn bounds_handler(
 /// Parse a single-range `Range: bytes=START-[END]` header. Multi-range and
 /// suffix forms are rejected because object_store's HTTP store does not need
 /// them for this loopback COG path.
-fn parse_byte_range(h: &str, total: u64) -> Option<(u64, u64)> {
-    if total == 0 {
+fn parse_byte_range(range_header: &str, total_bytes: u64) -> Option<(u64, u64)> {
+    if total_bytes == 0 {
         return None;
     }
-    let spec = h.strip_prefix("bytes=")?;
+    let spec = range_header.strip_prefix("bytes=")?;
     if spec.contains(',') {
         return None;
     }
-    let (s, e) = spec.split_once('-')?;
-    if s.trim().is_empty() {
+    let (start_raw, end_raw) = spec.split_once('-')?;
+    if start_raw.trim().is_empty() {
         // Suffix range `bytes=-N`: the last N bytes. TIFF/COG readers use
         // this to fetch the file footer before they know the total size.
-        let n: u64 = e.trim().parse().ok()?;
-        if n == 0 {
+        let suffix_len: u64 = end_raw.trim().parse().ok()?;
+        if suffix_len == 0 {
             return None;
         }
-        let start = total.saturating_sub(n);
-        return Some((start, total - 1));
+        let start = total_bytes.saturating_sub(suffix_len);
+        return Some((start, total_bytes - 1));
     }
-    let start: u64 = s.trim().parse().ok()?;
-    let end: u64 = if e.trim().is_empty() {
-        total - 1
+    let start: u64 = start_raw.trim().parse().ok()?;
+    let end: u64 = if end_raw.trim().is_empty() {
+        total_bytes - 1
     } else {
-        e.trim().parse().ok()?
+        end_raw.trim().parse().ok()?
     };
-    let end = end.min(total - 1);
-    if start > end || start >= total {
+    let end = end.min(total_bytes - 1);
+    if start > end || start >= total_bytes {
         return None;
     }
     Some((start, end))
@@ -967,7 +972,7 @@ pub async fn data_file_handler(
     }
     struct AccountedResponse {
         bytes: Vec<u8>,
-        _work: async_geotiff::resource::WorkReservation,
+        _work: async_geotiff::work_budget::WorkReservation,
         _slot: tokio::sync::OwnedSemaphorePermit,
     }
     impl AsRef<[u8]> for AccountedResponse {
@@ -1122,7 +1127,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct OriginGate {
         blocked: Arc<AtomicBool>,
-        gets: Arc<AtomicUsize>,
+        get_count: Arc<AtomicUsize>,
         reached: Arc<tokio::sync::Notify>,
         released: Arc<tokio::sync::Notify>,
     }
@@ -1133,7 +1138,7 @@ mod tests {
         next: axum::middleware::Next,
     ) -> Response {
         if request.method() == Method::GET {
-            gate.gets.fetch_add(1, Ordering::SeqCst);
+            gate.get_count.fetch_add(1, Ordering::SeqCst);
         }
         if request.method() != Method::HEAD && gate.blocked.load(Ordering::SeqCst) {
             gate.reached.notify_one();
@@ -1275,11 +1280,12 @@ mod tests {
             })
             .collect();
         wait_until(|| {
-            state.requests.available_permits() == 63 || tasks.iter().any(|task| task.is_finished())
+            state.request_limiter.available_permits() == 63
+                || tasks.iter().any(|task| task.is_finished())
         })
         .await;
         assert_eq!(
-            state.requests.available_permits(),
+            state.request_limiter.available_permits(),
             63,
             "{source:?}, attach_first={attach_first}"
         );
@@ -1293,7 +1299,7 @@ mod tests {
             tasks.iter().all(|task| !task.is_finished()),
             "hidden 30-second deadline in {source:?}"
         );
-        assert_eq!(state.requests.available_permits(), 63);
+        assert_eq!(state.request_limiter.available_permits(), 63);
         tokio::time::advance(Duration::from_secs(30)).await;
         wait_until(|| tasks.iter().all(|task| task.is_finished())).await;
         for task in tasks {
@@ -1307,7 +1313,7 @@ mod tests {
             );
             assert_eq!(body, "request deadline exceeded");
         }
-        wait_until(|| state.requests.available_permits() == 128).await;
+        wait_until(|| state.request_limiter.available_permits() == 128).await;
         assert_eq!(state.request_slots.available_permits(), 128);
         gate.blocked.store(false, Ordering::SeqCst);
         gate.released.notify_waiters();
@@ -1316,7 +1322,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runtime_request_tuning_reaches_lazy_default_and_json_mosaics() {
+    async fn request_tuning_applies_to_lazy_tilers() {
         for (source, attach_first) in [
             (TileSource::Lazy, false),
             (TileSource::Default, false),
@@ -1336,7 +1342,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runtime_prefetch_tuning_controls_lazy_dataset_neighbor_gets() {
+    async fn prefetch_tuning_fetches_neighbor_blocks() {
         let (origin, gate) = fixture_origin().await;
         let mut foreground_gets = 0;
         for ring in [0, 1] {
@@ -1352,7 +1358,7 @@ mod tests {
             state.tiler_for(Some("rgb_nodata.tif")).await.unwrap();
             let state = state.with_runtime_tuning(2, 2, ring, None);
             let tiler = state.tiler_for(Some("rgb_nodata.tif")).await.unwrap();
-            gate.gets.store(0, Ordering::SeqCst);
+            gate.get_count.store(0, Ordering::SeqCst);
             let [west, south, east, north] = tiler.wgs84_bounds().unwrap();
             // A fine tile well inside the fixture's first native block has three neighbors.
             let lon = west + (east - west) / 8.0;
@@ -1369,11 +1375,11 @@ mod tests {
             assert!(tiler.warp_tile(coord, &style).await.unwrap().is_some());
             if ring == 0 {
                 assert_eq!(cache.stats().decoded, 1);
-                foreground_gets = gate.gets.load(Ordering::SeqCst);
+                foreground_gets = gate.get_count.load(Ordering::SeqCst);
                 assert!(foreground_gets > 0);
             } else {
                 wait_until(|| cache.stats().decoded == 4).await;
-                assert!(gate.gets.load(Ordering::SeqCst) > foreground_gets);
+                assert!(gate.get_count.load(Ordering::SeqCst) > foreground_gets);
             }
         }
     }
@@ -1535,7 +1541,9 @@ mod tests {
             None,
             vec![],
             "http://127.0.0.1:0",
-            Arc::new(BlockCache::new(async_geotiff::io::CacheConfig::default())),
+            Arc::new(BlockCache::new(
+                async_geotiff::io::BlockCacheConfig::default(),
+            )),
         )
         .with_mosaic(Arc::new(mosaic));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1637,7 +1645,9 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let cache = Arc::new(BlockCache::new(async_geotiff::io::CacheConfig::default()));
+            let cache = Arc::new(BlockCache::new(
+                async_geotiff::io::BlockCacheConfig::default(),
+            ));
             let state = AppState::new(
                 Some(Arc::new(Tiler::new(Arc::new(reader)))),
                 None,
@@ -1670,7 +1680,9 @@ mod tests {
     async fn local_ranges_return_validators_and_reject_stale_if_match() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("sample.tif"), b"abcdefgh").unwrap();
-        let cache = Arc::new(BlockCache::new(async_geotiff::io::CacheConfig::default()));
+        let cache = Arc::new(BlockCache::new(
+            async_geotiff::io::BlockCacheConfig::default(),
+        ));
         let state = AppState::new(
             None,
             Some(dir.path().to_owned()),
@@ -1739,7 +1751,9 @@ mod tests {
 
     #[test]
     fn router_builds_with_axum_08_capture_syntax() {
-        let block_cache = Arc::new(BlockCache::new(async_geotiff::io::CacheConfig::default()));
+        let block_cache = Arc::new(BlockCache::new(
+            async_geotiff::io::BlockCacheConfig::default(),
+        ));
         let state = AppState::new(None, None, Vec::new(), "http://127.0.0.1:0", block_cache);
         let _router = router(state);
     }

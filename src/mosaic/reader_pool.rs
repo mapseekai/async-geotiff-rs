@@ -4,7 +4,7 @@
 //!
 //! Readers in the pool share one [`BlockCache`] capacity for resident decoded
 //! blocks. Readers that reopen the same asset can reuse its cached blocks.
-//! Active work uses a separate [`crate::resource::WorkBudget`].
+//! Active work uses a separate [`crate::work_budget::WorkBudget`].
 
 use std::sync::Arc;
 
@@ -12,9 +12,9 @@ use object_store::ObjectStore;
 
 use crate::blocking::CpuLimiter;
 use crate::error::{AgError, AgResult};
-use crate::io::{BlockCache, CacheConfig, CogReader, ReaderConfig};
+use crate::io::{BlockCache, BlockCacheConfig, CogReader, ReaderConfig};
 
-use super::ssrf::{checked_http_store, HttpAccessPolicy};
+use super::http_policy::{checked_http_store, HttpAccessPolicy};
 
 /// How a mosaic reaches its assets. The two modes are mutually exclusive per
 /// pool: HTTP (each asset key is an HTTP URL, the default) or one
@@ -32,8 +32,8 @@ pub enum Backend {
     Store(Arc<dyn ObjectStore>),
 }
 
-fn redact_http_url(addr: &str) -> String {
-    let Ok(mut url) = url::Url::parse(addr) else {
+fn redact_http_url(raw_url: &str) -> String {
+    let Ok(mut url) = url::Url::parse(raw_url) else {
         return "<invalid HTTP URL>".into();
     };
     if !matches!(url.scheme(), "http" | "https")
@@ -47,11 +47,11 @@ fn redact_http_url(addr: &str) -> String {
     url.into()
 }
 
-fn open_error(key: &str, http: bool, error: &AgError) -> AgError {
+fn format_open_error(key: &str, is_http: bool, error: &AgError) -> AgError {
     if let Some(resource) = crate::io::snapshot::resource_error(error) {
         return resource;
     }
-    if http {
+    if is_http {
         // Transport errors can contain normalized URLs that literal replacement misses.
         AgError::Mosaic(format!(
             "open asset {}: HTTP asset open failed",
@@ -66,9 +66,9 @@ static NEXT_POOL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 
 #[derive(Clone)]
 pub struct ReaderPool {
-    work_budget: crate::resource::WorkBudget,
+    work_budget: crate::work_budget::WorkBudget,
     namespace: u64,
-    reads: Arc<tokio::sync::Semaphore>,
+    read_limiter: Arc<tokio::sync::Semaphore>,
     cache: moka::future::Cache<(String, String), Arc<CogReader>>,
     block_cache: Arc<BlockCache>,
     /// One CPU-job limiter shared by every reader the pool opens, so the whole
@@ -84,9 +84,9 @@ pub struct ReaderPool {
 
 /// Builds a [`ReaderPool`]. Both knobs are optional: the default backend is
 /// [`Backend::Http`] and the default block cache is a fresh
-/// `BlockCache::new(CacheConfig::default())` private to this pool.
+/// `BlockCache::new(BlockCacheConfig::default())` private to this pool.
 pub struct ReaderPoolBuilder {
-    work_budget: crate::resource::WorkBudget,
+    work_budget: crate::work_budget::WorkBudget,
     capacity: u64,
     block_cache: Option<Arc<BlockCache>>,
     backend: Backend,
@@ -95,7 +95,7 @@ pub struct ReaderPoolBuilder {
 
 impl ReaderPoolBuilder {
     /// Share active working-buffer accounting with mosaic/tiler work.
-    pub fn work_budget(mut self, budget: crate::resource::WorkBudget) -> Self {
+    pub fn work_budget(mut self, budget: crate::work_budget::WorkBudget) -> Self {
         self.work_budget = budget;
         self
     }
@@ -131,11 +131,11 @@ impl ReaderPoolBuilder {
         ReaderPool {
             work_budget: self.work_budget,
             namespace: NEXT_POOL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            reads: Arc::new(tokio::sync::Semaphore::new(8)),
+            read_limiter: Arc::new(tokio::sync::Semaphore::new(8)),
             cache: moka::future::Cache::new(self.capacity),
             block_cache: self
                 .block_cache
-                .unwrap_or_else(|| Arc::new(BlockCache::new(CacheConfig::default()))),
+                .unwrap_or_else(|| Arc::new(BlockCache::new(BlockCacheConfig::default()))),
             cpu: CpuLimiter::default(),
             backend: self.backend,
             http_policy: self.http_policy,
@@ -147,7 +147,7 @@ impl ReaderPool {
     /// Start building a pool that keeps at most `capacity` opened readers.
     pub fn builder(capacity: u64) -> ReaderPoolBuilder {
         ReaderPoolBuilder {
-            work_budget: crate::resource::WorkBudget::global(),
+            work_budget: crate::work_budget::WorkBudget::global(),
             capacity,
             block_cache: None,
             backend: Backend::Http,
@@ -186,18 +186,18 @@ impl ReaderPool {
         // Fast path: hits dominate in steady state (adjacent tiles reuse the
         // same COG), including its caller-supplied immutable version.
         let cache_key = (key.to_owned(), source_id.to_owned());
-        if let Some(r) = self.cache.get(&cache_key).await {
-            return Ok(r);
+        if let Some(reader) = self.cache.get(&cache_key).await {
+            return Ok(reader);
         }
         let key_owned = key.to_string();
-        let source_id = format!(
+        let scoped_source_id = format!(
             "pool:{}:{}:{}:{}",
             self.namespace,
             source_id.len(),
             source_id,
             key
         );
-        let reads = self.reads.clone();
+        let read_limiter = self.read_limiter.clone();
         let work_budget = self.work_budget.clone();
         let block_cache = Arc::clone(&self.block_cache);
         let cpu = self.cpu.clone();
@@ -205,17 +205,17 @@ impl ReaderPool {
         let http_policy = self.http_policy.clone();
         self.cache
             .try_get_with(cache_key, async move {
-                let cfg = ReaderConfig {
+                let config = ReaderConfig {
                     work_budget,
                     redact_transport_errors: matches!(backend, Backend::Http),
-                    source_id,
+                    source_id: scoped_source_id,
                     block_cache,
                     cpu_limiter: Some(cpu),
-                    read_limiter: Some(reads),
+                    read_limiter: Some(read_limiter),
                     ..ReaderConfig::default()
                 };
-                let builder = CogReader::builder().reader_config(cfg);
-                let r = match backend {
+                let builder = CogReader::builder().reader_config(config);
+                let reader = match backend {
                     Backend::Store(store) => builder.open_object_store(store, &key_owned).await?,
                     Backend::Http => {
                         let store = checked_http_store(&key_owned, &http_policy).await?;
@@ -228,11 +228,11 @@ impl ReaderPool {
                         })?
                     }
                 };
-                Ok::<_, AgError>(Arc::new(r))
+                Ok::<_, AgError>(Arc::new(reader))
             })
             .await
             .map_err(|e: Arc<AgError>| {
-                open_error(key, matches!(self.backend, Backend::Http), e.as_ref())
+                format_open_error(key, matches!(self.backend, Backend::Http), e.as_ref())
             })
     }
 }
@@ -250,7 +250,7 @@ mod tests {
         ] {
             for http in [false, true] {
                 let recovered =
-                    open_error("https://example.com/data.tif?token=secret", http, &error);
+                    format_open_error("https://example.com/data.tif?token=secret", http, &error);
                 assert_eq!(
                     std::mem::discriminant(&recovered),
                     std::mem::discriminant(&error)
@@ -269,7 +269,7 @@ mod tests {
             ("https://audit%2Duser:audit%2Dpassword@example.com/x.tif", "https://example.com/x.tif"),
         ] {
             assert_eq!(redact_http_url(input), expected);
-            assert_eq!(open_error(input, true, &AgError::Tiff(input.into())).to_string(),
+            assert_eq!(format_open_error(input, true, &AgError::Tiff(input.into())).to_string(),
                 format!("mosaic: open asset {expected}: HTTP asset open failed"));
         }
         let key = "https://audit-user:audit-password@EXAMPLE.com:443/a/../x.tif?token=audit-query#audit-fragment";
@@ -277,7 +277,7 @@ mod tests {
         let normalized = url::Url::parse(key).unwrap().to_string();
         assert_ne!(normalized, key);
         let inner = AgError::Mosaic(format!("request failed at {normalized}"));
-        let error = open_error(key, true, &inner);
+        let error = format_open_error(key, true, &inner);
         for text in [error.to_string(), format!("{error:?}")] {
             for secret in [
                 "audit-user",
@@ -292,7 +292,7 @@ mod tests {
         for invalid in ["", "?token=audit-query", "https://audit-password@[bad"] {
             assert_eq!(redact_http_url(invalid), "<invalid HTTP URL>");
         }
-        let limit = open_error(
+        let limit = format_open_error(
             key,
             true,
             &AgError::ResourceLimit("budget exhausted".into()),
@@ -303,7 +303,7 @@ mod tests {
     #[test]
     fn store_open_errors_preserve_object_key_semantics() {
         let key = "scenes/a?not-a-query#not-a-fragment.tif";
-        let error = open_error(key, false, &AgError::Tiff("missing object".into()));
+        let error = format_open_error(key, false, &AgError::Tiff("missing object".into()));
         assert!(error.to_string().contains(key));
         assert!(error.to_string().contains("missing object"));
     }
@@ -394,133 +394,114 @@ mod tests {
         );
     }
 
-    mod identity {
-        use super::*;
-        #[tokio::test]
-        async fn audit_reader_identity_includes_source_version() {
-            let store =
-                Arc::new(object_store::local::LocalFileSystem::new_with_prefix(".").unwrap());
-            let pool = ReaderPool::builder(8)
-                .backend(Backend::Store(store))
-                .build();
-            let key = "tests/fixtures/rgb_nodata.tif";
-            let first = pool.get_or_open(key, "version1").await.unwrap();
-            let second = pool.get_or_open(key, "version2").await.unwrap();
-            assert!(!Arc::ptr_eq(&first, &second));
-        }
+    #[tokio::test]
+    async fn reader_identity_includes_source_version() {
+        let store = Arc::new(object_store::local::LocalFileSystem::new_with_prefix(".").unwrap());
+        let pool = ReaderPool::builder(8)
+            .backend(Backend::Store(store))
+            .build();
+        let key = "tests/fixtures/rgb_nodata.tif";
+        let first = pool.get_or_open(key, "version1").await.unwrap();
+        let second = pool.get_or_open(key, "version2").await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
     }
 
-    mod redirect {
-        use super::*;
-        #[tokio::test]
-        async fn audit_redirect_cannot_escape_validated_host() {
-            use axum::{response::Redirect, routing::get, Router};
-            use std::sync::atomic::{AtomicUsize, Ordering};
-            let hits = Arc::new(AtomicUsize::new(0));
-            let capture = hits.clone();
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let app =
-                Router::new()
-                    .route(
-                        "/start",
-                        get(move || async move {
-                            Redirect::temporary(&format!("http://{addr}/blocked"))
-                        }),
-                    )
-                    .route(
-                        "/blocked",
-                        get(move || {
-                            let hits = capture.clone();
-                            async move {
-                                hits.fetch_add(1, Ordering::SeqCst);
-                                "bad"
-                            }
-                        }),
-                    );
-            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    #[tokio::test]
+    async fn redirect_cannot_escape_validated_host() {
+        use axum::{response::Redirect, routing::get, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let capture = hits.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route(
+                "/start",
+                get(move || async move { Redirect::temporary(&format!("http://{addr}/blocked")) }),
+            )
+            .route(
+                "/blocked",
+                get(move || {
+                    let hits = capture.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        "bad"
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let pool = ReaderPool::builder(1)
+            .http_policy(HttpAccessPolicy::default().allow_host("localhost"))
+            .build();
+        assert!(pool
+            .get_or_open(
+                &format!("http://localhost:{}/start", addr.port()),
+                "redirect"
+            )
+            .await
+            .is_err());
+        server.abort();
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "redirect contacted blocked destination"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_cache_isolates_independent_pools() {
+        let cache = Arc::new(BlockCache::new(BlockCacheConfig::default()));
+        let store = Arc::new(object_store::local::LocalFileSystem::new_with_prefix(".").unwrap());
+        for _ in 0..2 {
             let pool = ReaderPool::builder(1)
-                .http_policy(HttpAccessPolicy::default().allow_host("localhost"))
-                .build();
-            assert!(pool
-                .get_or_open(
-                    &format!("http://localhost:{}/start", addr.port()),
-                    "redirect"
-                )
-                .await
-                .is_err());
-            server.abort();
-            assert_eq!(
-                hits.load(Ordering::SeqCst),
-                0,
-                "redirect contacted blocked destination"
-            );
-        }
-    }
-
-    mod namespace {
-        use super::*;
-        #[tokio::test]
-        async fn audit_shared_cache_isolates_independent_pools() {
-            let cache = Arc::new(BlockCache::new(CacheConfig::default()));
-            let store =
-                Arc::new(object_store::local::LocalFileSystem::new_with_prefix(".").unwrap());
-            for _ in 0..2 {
-                let pool = ReaderPool::builder(1)
-                    .backend(Backend::Store(store.clone()))
-                    .block_cache(cache.clone())
-                    .build();
-                pool.get_or_open("tests/fixtures/rgb_nodata.tif", "same-id")
-                    .await
-                    .unwrap()
-                    .read_window(0, 0, 0, 16, 16)
-                    .await
-                    .unwrap();
-            }
-            assert_eq!(
-                cache.stats().fetched,
-                2,
-                "independent pools must not assume source IDs share a namespace"
-            );
-        }
-    }
-
-    mod snapshot_refresh {
-        use super::*;
-        use object_store::{path::Path, ObjectStoreExt};
-        #[tokio::test]
-        async fn invalidation_opens_a_new_snapshot_without_reusing_old_blocks() {
-            let store = Arc::new(object_store::memory::InMemory::new());
-            let path = Path::from("changing.tif");
-            let mut bytes = include_bytes!("../../tests/fixtures/rgb_nodata.tif").to_vec();
-            store.put(&path, bytes.clone().into()).await.unwrap();
-            let pool = ReaderPool::builder(2)
                 .backend(Backend::Store(store.clone()))
+                .block_cache(cache.clone())
                 .build();
-            let old = pool.get_or_open(path.as_ref(), "logical").await.unwrap();
-            let old_pixel = old.read_window(0, 0, 0, 1, 1).await.unwrap();
-            let ifd = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
-            let n = u16::from_le_bytes(bytes[ifd..ifd + 2].try_into().unwrap()) as usize;
-            let entry = (0..n)
-                .map(|i| ifd + 2 + 12 * i)
-                .find(|&i| u16::from_le_bytes(bytes[i..i + 2].try_into().unwrap()) == 324)
+            pool.get_or_open("tests/fixtures/rgb_nodata.tif", "same-id")
+                .await
+                .unwrap()
+                .read_window(0, 0, 0, 16, 16)
+                .await
                 .unwrap();
-            let offsets =
-                u32::from_le_bytes(bytes[entry + 8..entry + 12].try_into().unwrap()) as usize;
-            let pixel =
-                u32::from_le_bytes(bytes[offsets..offsets + 4].try_into().unwrap()) as usize;
-            bytes[pixel] = 150;
-            store.put(&path, bytes.into()).await.unwrap();
-            assert!(Arc::ptr_eq(
-                &old,
-                &pool.get_or_open(path.as_ref(), "logical").await.unwrap()
-            ));
-            assert!(old.read_window(0, 32, 0, 1, 1).await.is_err());
-            pool.invalidate(path.as_ref(), "logical").await;
-            let fresh = pool.get_or_open(path.as_ref(), "logical").await.unwrap();
-            assert!(!Arc::ptr_eq(&old, &fresh));
-            let new_pixel = fresh.read_window(0, 0, 0, 1, 1).await.unwrap();
-            assert_ne!(old_pixel.pixels.to_f64(), new_pixel.pixels.to_f64());
         }
+        assert_eq!(
+            cache.stats().fetched,
+            2,
+            "independent pools must not assume source IDs share a namespace"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalidation_opens_a_new_snapshot_without_reusing_old_blocks() {
+        use object_store::{path::Path, ObjectStoreExt};
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let path = Path::from("changing.tif");
+        let mut bytes = include_bytes!("../../tests/fixtures/rgb_nodata.tif").to_vec();
+        store.put(&path, bytes.clone().into()).await.unwrap();
+        let pool = ReaderPool::builder(2)
+            .backend(Backend::Store(store.clone()))
+            .build();
+        let old = pool.get_or_open(path.as_ref(), "logical").await.unwrap();
+        let old_pixel = old.read_window(0, 0, 0, 1, 1).await.unwrap();
+        let ifd = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        let entry_count = u16::from_le_bytes(bytes[ifd..ifd + 2].try_into().unwrap()) as usize;
+        let entry = (0..entry_count)
+            .map(|i| ifd + 2 + 12 * i)
+            .find(|&i| u16::from_le_bytes(bytes[i..i + 2].try_into().unwrap()) == 324)
+            .unwrap();
+        let offsets = u32::from_le_bytes(bytes[entry + 8..entry + 12].try_into().unwrap()) as usize;
+        let pixel = u32::from_le_bytes(bytes[offsets..offsets + 4].try_into().unwrap()) as usize;
+        bytes[pixel] = 150;
+        store.put(&path, bytes.into()).await.unwrap();
+        assert!(Arc::ptr_eq(
+            &old,
+            &pool.get_or_open(path.as_ref(), "logical").await.unwrap()
+        ));
+        assert!(old.read_window(0, 32, 0, 1, 1).await.is_err());
+        pool.invalidate(path.as_ref(), "logical").await;
+        let fresh = pool.get_or_open(path.as_ref(), "logical").await.unwrap();
+        assert!(!Arc::ptr_eq(&old, &fresh));
+        let new_pixel = fresh.read_window(0, 0, 0, 1, 1).await.unwrap();
+        assert_ne!(old_pixel.pixels.to_f64(), new_pixel.pixels.to_f64());
     }
 }

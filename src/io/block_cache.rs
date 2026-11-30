@@ -8,12 +8,35 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_tiff::Array;
 use tokio::sync::watch;
 
 use crate::error::AgError;
-use crate::io::cache::CacheConfig;
+
+/// Tuning for the decoded-block cache. `max_bytes` bounds total resident
+/// pixel memory across all cached blocks (moka evicts via TinyLFU). `ttl` is
+/// opt-in; COG data is immutable so the default relies on capacity eviction.
+#[derive(Clone, Copy, Debug)]
+pub struct BlockCacheConfig {
+    /// Resident decoded-pixel byte capacity; defaults to 512 MiB.
+    /// Eviction is eventually consistent and does not account for caller-held
+    /// clones or decode working buffers. A zero capacity disables retention.
+    pub max_bytes: u64,
+    /// Optional lifetime of an inserted decoded block. Defaults to `None`,
+    /// relying on capacity eviction and immutable source identities.
+    pub ttl: Option<Duration>,
+}
+
+impl Default for BlockCacheConfig {
+    fn default() -> Self {
+        Self {
+            max_bytes: 512 << 20,
+            ttl: None,
+        }
+    }
+}
 
 /// Result of an in-flight block fetch+decode, cloneable so concurrent waiters
 /// each get a copy. The error is `Arc`-wrapped because `AgError` is not `Clone`.
@@ -183,12 +206,12 @@ pub struct BlockCache {
 }
 
 impl BlockCache {
-    /// Build a new cache honoring `cfg`.
-    pub fn new(cfg: CacheConfig) -> Self {
+    /// Build a new cache honoring `config`.
+    pub fn new(config: BlockCacheConfig) -> Self {
         let mut builder = moka::future::Cache::builder()
-            .max_capacity(cfg.max_bytes)
+            .max_capacity(config.max_bytes)
             .weigher(|_k: &BlockKey, v: &Arc<DecodedBlock>| v.weight());
-        if let Some(ttl) = cfg.ttl {
+        if let Some(ttl) = config.ttl {
             builder = builder.time_to_live(ttl);
         }
         Self {
@@ -261,10 +284,12 @@ impl BlockCache {
         }
     }
 
-    /// Record that `n` blocks were fetched from the object store. Called by the
+    /// Record that `block_count` blocks were fetched from the object store. Called by the
     /// reader after a coalesced fetch of cache misses.
-    pub(crate) fn record_fetched(&self, n: u64) {
-        self.counters.fetched.fetch_add(n, Ordering::Relaxed);
+    pub(crate) fn record_fetched(&self, block_count: u64) {
+        self.counters
+            .fetched
+            .fetch_add(block_count, Ordering::Relaxed);
     }
 
     /// Return the cached block for `key`, calling `init` exactly once when
@@ -318,7 +343,7 @@ impl BlockCache {
     /// `run_pending_tasks` first makes it deterministic in unit tests.
     ///
     /// Intended for tests and diagnostics only; do not call on hot paths.
-    pub async fn sync_count(&self) -> u64 {
+    pub async fn flush_and_count(&self) -> u64 {
         self.inner.run_pending_tasks().await;
         self.inner.entry_count()
     }
@@ -339,7 +364,7 @@ mod tests {
 
     use super::*;
     use crate::error::AgError;
-    use crate::io::cache::CacheConfig;
+    use crate::io::block_cache::BlockCacheConfig;
 
     /// Open the checked-in UInt16 fixture and decode tile (0, 0).
     ///
@@ -373,7 +398,7 @@ mod tests {
     }
 
     fn default_cache() -> BlockCache {
-        BlockCache::new(CacheConfig::default())
+        BlockCache::new(BlockCacheConfig::default())
     }
 
     // ── Test 1 ──────────────────────────────────────────────────────────────
@@ -490,7 +515,11 @@ mod tests {
         // Both tiles come from the same fixture so their weights should match.
         assert_eq!(b2.weight(), expected_weight, "second block weight mismatch");
 
-        assert_eq!(cache.sync_count().await, 2, "cache should hold 2 entries");
+        assert_eq!(
+            cache.flush_and_count().await,
+            2,
+            "cache should hold 2 entries"
+        );
     }
 
     #[tokio::test]
@@ -568,7 +597,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn audit_claim_rechecks_cache_after_stale_miss() {
+    async fn claim_rechecks_after_stale_miss() {
         let cache = default_cache();
         let key = make_key("race");
         assert!(cache.get(&key).await.is_none());
@@ -587,7 +616,7 @@ mod tests {
     #[tokio::test]
     async fn stats_track_hits_misses_decode_and_fetch() {
         let array = sample_array().await;
-        let cache = BlockCache::new(CacheConfig::default());
+        let cache = BlockCache::new(BlockCacheConfig::default());
         let key = make_key("s1");
 
         // Initial probe → miss.
@@ -608,7 +637,7 @@ mod tests {
 
         // `entries`/`resident_bytes` are eventually consistent in moka; flush
         // pending tasks so they reflect the single insert deterministically.
-        let _ = cache.sync_count().await;
+        let _ = cache.flush_and_count().await;
         let s = cache.stats();
         assert_eq!(s.hits, 2, "hits");
         assert_eq!(s.misses, 2, "misses");

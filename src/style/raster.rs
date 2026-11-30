@@ -41,14 +41,14 @@ pub(crate) fn check_source_alpha(reader: &CogReader) -> AgResult<()> {
 
 #[derive(Debug, Clone)]
 pub(crate) struct RasterPlan {
-    pub(crate) key: String,
+    pub(crate) style_json: String,
     pub(crate) categorical: bool,
     pub(crate) mosaic: Option<RasterMosaic>,
     inputs: Vec<Vec<expression::Token>>,
     dependencies: Vec<usize>,
     pub(crate) stretch: Stretch,
     pub(crate) statistics: Statistics,
-    transparent: bool,
+    mask_out_of_range: bool,
     colors: Colors,
     gamma: Vec<(String, f64)>,
     opacity: f64,
@@ -74,7 +74,7 @@ pub(crate) struct RasterMosaic {
     selection: String,
     pub(crate) after_channels: bool,
     #[cfg(feature = "mosaic")]
-    pub(crate) rank: usize,
+    pub(crate) rank_channel_index: usize,
 }
 
 #[cfg(feature = "mosaic")]
@@ -105,7 +105,7 @@ enum Colors {
 mod compiler;
 
 #[inline]
-fn byte(value: f64) -> u8 {
+fn quantize_u8(value: f64) -> u8 {
     let t = 255.0 * value.clamp(0.0, 1.0);
     let half = t.floor() + 0.5;
     let t = if (t - half).abs() <= 1e-10 { half } else { t };
@@ -129,7 +129,7 @@ pub(crate) fn normalize(x: f64, lo: f64, hi: f64) -> f64 {
 /// Multiplication suffices away from byte boundaries. Near a half step use
 /// the original division and quantizer, including its 1e-10 tie tolerance.
 #[inline]
-fn range_byte(value: f64, (lo, hi, span, scale): (f64, f64, f64, f64)) -> u8 {
+fn quantize_range_u8(value: f64, (lo, hi, span, scale): (f64, f64, f64, f64)) -> u8 {
     if lo == hi && value == lo {
         return 128;
     }
@@ -140,7 +140,7 @@ fn range_byte(value: f64, (lo, hi, span, scale): (f64, f64, f64, f64)) -> u8 {
         return 255;
     }
     if !span.is_finite() || !scale.is_finite() {
-        return byte(normalize(value, lo, hi));
+        return quantize_u8(normalize(value, lo, hi));
     }
     let scaled = (value - lo) * scale;
     // Interior values are nonnegative; the cast already truncates, so an
@@ -149,7 +149,7 @@ fn range_byte(value: f64, (lo, hi, span, scale): (f64, f64, f64, f64)) -> u8 {
     // Even a subnormal scale has <1e-12 byte error on an interior
     // sample. The margin also encloses the quantizer's snapping tolerance.
     if ((scaled - f64::from(rounded)).abs() - 0.5).abs() < 1e-8 {
-        byte((value - lo) / span)
+        quantize_u8((value - lo) / span)
     } else {
         rounded
     }
@@ -166,7 +166,7 @@ impl RasterPlan {
         src: &ImageData,
         dst_crs: &crate::crs::Crs,
         dst_bbox: crate::bounds::Bbox,
-        size: usize,
+        tile_size: usize,
         resampling: Resampling,
     ) -> AgResult<ImageData> {
         if self.dependencies.iter().any(|&b| b >= src.pixels.bands()) {
@@ -182,7 +182,9 @@ impl RasterPlan {
                 if matches!(src.pixels, PixelData::U8(_) | PixelData::U16(_))
                     && self.dependencies.iter().copied().eq(0..src.pixels.bands())
                 {
-                    return crate::warp::warp(src, dst_crs, dst_bbox, size, size, resampling);
+                    return crate::warp::warp(
+                        src, dst_crs, dst_bbox, tile_size, tile_size, resampling,
+                    );
                 }
                 let pixels = match &src.pixels {
                     PixelData::U8(a) => Some(PixelData::U8(a.select(Axis(0), &self.dependencies))),
@@ -200,7 +202,9 @@ impl RasterPlan {
                         bbox: src.bbox,
                         transform: src.transform,
                     };
-                    return crate::warp::warp(&selected, dst_crs, dst_bbox, size, size, resampling);
+                    return crate::warp::warp(
+                        &selected, dst_crs, dst_bbox, tile_size, tile_size, resampling,
+                    );
                 }
             }
             return crate::warp::reproject::warp_selected(
@@ -208,8 +212,8 @@ impl RasterPlan {
                 &self.dependencies,
                 dst_crs,
                 dst_bbox,
-                size,
-                size,
+                tile_size,
+                tile_size,
                 resampling,
             );
         }
@@ -222,10 +226,12 @@ impl RasterPlan {
             bbox: src.bbox,
             transform: src.transform,
         };
-        crate::warp::warp(&coverage, dst_crs, dst_bbox, size, size, resampling)
+        crate::warp::warp(
+            &coverage, dst_crs, dst_bbox, tile_size, tile_size, resampling,
+        )
     }
 
-    pub(crate) fn compact(&self) -> Self {
+    pub(crate) fn compacted(&self) -> Self {
         let mut bound = self.clone();
         for token in bound.inputs.iter_mut().flatten() {
             if let expression::Token::Band(b) = token {
@@ -249,7 +255,7 @@ impl RasterPlan {
         format: TileFormat,
     ) -> AgResult<Bytes> {
         let image = self.warp_dependencies(src, dst_crs, dst_bbox, size, resampling)?;
-        self.compact().render(&image, None, format)
+        self.compacted().render(&image, None, format)
     }
 
     pub(crate) fn mosaic_band_count(&self) -> usize {
@@ -265,7 +271,7 @@ impl RasterPlan {
         if !self.mosaic.as_ref().is_some_and(|m| m.after_channels) {
             return image;
         }
-        let bound = self.compact();
+        let bound = self.compacted();
         if bound.inputs.len() == image.pixels.bands()
             && bound.inputs.iter().enumerate().all(
                 |(i, tokens)| matches!(tokens.as_slice(), [expression::Token::Band(b)] if *b == i),
@@ -290,7 +296,7 @@ impl RasterPlan {
                 *sample = src[[b, r, c]];
             }
             for (b, tokens) in bound.inputs.iter().enumerate() {
-                let value = expression::eval_rpn_with(tokens, &samples, &mut stack);
+                let value = expression::eval_rpn_with_stack(tokens, &samples, &mut stack);
                 pixels[[b, r, c]] = value;
                 *valid &= value.is_finite();
             }
@@ -304,7 +310,7 @@ impl RasterPlan {
 
     #[cfg(feature = "mosaic")]
     pub(crate) fn render_mosaic(&self, image: &ImageData, format: TileFormat) -> AgResult<Bytes> {
-        let mut bound = self.compact();
+        let mut bound = self.compacted();
         if self.mosaic.as_ref().is_some_and(|m| m.after_channels) {
             bound.inputs = (0..self.inputs.len())
                 .map(|b| vec![expression::Token::Band(b)])
@@ -319,7 +325,7 @@ impl RasterPlan {
         image: &ImageData,
         channels_ready: bool,
     ) -> Vec<Vec<f64>> {
-        let mut bound = self.compact();
+        let mut bound = self.compacted();
         if channels_ready {
             bound.inputs = (0..self.inputs.len())
                 .map(|b| vec![expression::Token::Band(b)])
@@ -376,7 +382,7 @@ impl RasterPlan {
             for (v, tokens) in tuple.iter_mut().zip(&bound.inputs) {
                 *v = match tokens.as_slice() {
                     [expression::Token::Band(b)] => samples[*b],
-                    _ => expression::eval_rpn_with(tokens, &samples, &mut stack),
+                    _ => expression::eval_rpn_with_stack(tokens, &samples, &mut stack),
                 };
             }
             // RGB statistics consume only complete valid tuples.
@@ -434,35 +440,47 @@ impl RasterPlan {
         let lut = |size| {
             std::array::from_fn(|b| {
                 (0..size)
-                    .map(|v| byte(transfers[b].apply(v as f64, false).expect("range transfer")))
+                    .map(|v| {
+                        quantize_u8(transfers[b].apply(v as f64, false).expect("range transfer"))
+                    })
                     .collect()
             })
         };
         let rgba = match &image.pixels {
-            PixelData::U8(a) => self.rgb_array(
+            PixelData::U8(a) => self.render_rgb_to_rgba(
                 a,
                 image.mask.as_ref(),
                 nodata,
                 &bands,
                 Some(self.rgb_luts.u8.get_or_init(|| lut(256))),
             ),
-            PixelData::U16(a) => self.rgb_array(
+            PixelData::U16(a) => self.render_rgb_to_rgba(
                 a,
                 image.mask.as_ref(),
                 nodata,
                 &bands,
                 Some(self.rgb_luts.u16.get_or_init(|| lut(65536))),
             ),
-            PixelData::I16(a) => self.rgb_array(a, image.mask.as_ref(), nodata, &bands, None),
-            PixelData::U32(a) => self.rgb_array(a, image.mask.as_ref(), nodata, &bands, None),
-            PixelData::I32(a) => self.rgb_array(a, image.mask.as_ref(), nodata, &bands, None),
-            PixelData::F32(a) => self.rgb_array(a, image.mask.as_ref(), nodata, &bands, None),
-            PixelData::F64(a) => self.rgb_array(a, image.mask.as_ref(), nodata, &bands, None),
+            PixelData::I16(a) => {
+                self.render_rgb_to_rgba(a, image.mask.as_ref(), nodata, &bands, None)
+            }
+            PixelData::U32(a) => {
+                self.render_rgb_to_rgba(a, image.mask.as_ref(), nodata, &bands, None)
+            }
+            PixelData::I32(a) => {
+                self.render_rgb_to_rgba(a, image.mask.as_ref(), nodata, &bands, None)
+            }
+            PixelData::F32(a) => {
+                self.render_rgb_to_rgba(a, image.mask.as_ref(), nodata, &bands, None)
+            }
+            PixelData::F64(a) => {
+                self.render_rgb_to_rgba(a, image.mask.as_ref(), nodata, &bands, None)
+            }
         };
         rgba.map(|rgba| encode(&rgba, format)).transpose()
     }
 
-    fn rgb_array<T: Copy + Into<f64> + Sync>(
+    fn render_rgb_to_rgba<T: Copy + Into<f64> + Sync>(
         &self,
         src: &Array3<T>,
         mask: Option<&Array2<bool>>,
@@ -485,11 +503,11 @@ impl RasterPlan {
             Transfer::Range(lo, hi) => (lo, hi, hi - lo, 255.0 / (hi - lo)),
             _ => unreachable!("RGB range fast path"),
         });
-        let byte_ranges = ranges
+        let is_u8_range = ranges
             .iter()
             .all(|&(lo, hi, _, _)| lo == 0.0 && hi == 255.0);
         let mut rgba = Array3::zeros((src.shape()[1], src.shape()[2], 4));
-        let alpha = byte(self.opacity);
+        let alpha = quantize_u8(self.opacity);
         if alpha == 0 {
             return Some(rgba);
         }
@@ -505,12 +523,12 @@ impl RasterPlan {
                 .zip(out.chunks_exact_mut(4))
                 .enumerate();
             // A LUT is supplied only for finite native U8/U16 samples.
-            if let Some(lut) = lut.filter(|_| nodata.is_none() && !self.transparent) {
+            if let Some(lut) = lut.filter(|_| nodata.is_none() && !self.mask_out_of_range) {
                 for (offset, (((&r, &g), &b), pixel)) in pixels {
                     if mask.is_some_and(|m| !m[start + offset]) {
                         continue;
                     }
-                    let rgb = if byte_ranges {
+                    let rgb = if is_u8_range {
                         [r.into() as u8, g.into() as u8, b.into() as u8]
                     } else {
                         [
@@ -533,7 +551,7 @@ impl RasterPlan {
                 if values.iter().any(|&v| !v.is_finite() || nodata == Some(v)) {
                     continue;
                 }
-                if self.transparent
+                if self.mask_out_of_range
                     && values
                         .iter()
                         .zip(ranges)
@@ -541,16 +559,16 @@ impl RasterPlan {
                 {
                     continue;
                 }
-                for b in 0..3 {
-                    pixel[b] = if byte_ranges && lut.is_some() {
+                for channel in 0..3 {
+                    pixel[channel] = if is_u8_range && lut.is_some() {
                         // Integer samples with a 0..255 range need no table lookup.
-                        values[b] as u8
+                        values[channel] as u8
                     } else if let Some(lut) = lut {
-                        lut[b][values[b] as usize]
-                    } else if byte_ranges {
-                        range_byte(values[b], (0.0, 255.0, 255.0, 1.0))
+                        lut[channel][values[channel] as usize]
+                    } else if is_u8_range {
+                        quantize_range_u8(values[channel], (0.0, 255.0, 255.0, 1.0))
                     } else {
-                        range_byte(values[b], ranges[b])
+                        quantize_range_u8(values[channel], ranges[channel])
                     };
                 }
                 pixel[3] = alpha;
@@ -627,20 +645,20 @@ impl RasterPlan {
                     continue;
                 }
                 for (value, tokens) in values.iter_mut().zip(&self.inputs) {
-                    *value = expression::eval_rpn_with(tokens, &samples, &mut stack);
+                    *value = expression::eval_rpn_with_stack(tokens, &samples, &mut stack);
                 }
                 if values.iter().any(|x| !x.is_finite()) {
                     continue;
                 }
-                let data = values[0];
-                let display = !matches!(
+                let raw_value = values[0];
+                let uses_display_domain = !matches!(
                     self.colors,
                     Colors::Exact(_, true) | Colors::Intervals(_, true) | Colors::Solid(_)
                 );
-                if display {
+                if uses_display_domain {
                     let mut valid = true;
                     for (x, transfer) in values.iter_mut().zip(transfers) {
-                        match transfer.apply(*x, self.transparent) {
+                        match transfer.apply(*x, self.mask_out_of_range) {
                             Some(value) => *x = value,
                             None => {
                                 valid = false;
@@ -666,14 +684,14 @@ impl RasterPlan {
                         [g, g, g, 1.0]
                     }
                     Colors::Named(lut) => {
-                        lut[byte(values[0]) as usize].map(|x| f64::from(x) / 255.0)
+                        lut[quantize_u8(values[0]) as usize].map(|x| f64::from(x) / 255.0)
                     }
                     Colors::Solid(color) => color.map(|x| f64::from(x) / 255.0),
                     Colors::Exact(entries, raw) => {
                         let key = if *raw {
-                            data
+                            raw_value
                         } else {
-                            f64::from(byte(values[0]))
+                            f64::from(quantize_u8(values[0]))
                         };
                         // Numeric ordering preserves exact matching, including -0 == 0.
                         let index = entries.partition_point(|(v, _)| *v < key);
@@ -686,9 +704,9 @@ impl RasterPlan {
                     }
                     Colors::Intervals(entries, raw) => {
                         let key = if *raw {
-                            data
+                            raw_value
                         } else {
-                            f64::from(byte(values[0]))
+                            f64::from(quantize_u8(values[0]))
                         };
                         // SDK validation guarantees sorted, non-overlapping intervals.
                         let index = entries.partition_point(|(_, hi, _)| *hi <= key);
@@ -701,7 +719,7 @@ impl RasterPlan {
                     }
                 };
                 color[3] *= self.opacity;
-                let mut pixel = color.map(byte);
+                let mut pixel = color.map(quantize_u8);
                 if pixel[3] == 0 {
                     pixel = [0; 4];
                 }
@@ -720,7 +738,7 @@ fn sample_bands<T: Copy + Into<f64>>(
     src: &Array3<T>,
     mask: Option<&Array2<bool>>,
     bands: &[usize],
-    k: usize,
+    sample_count: usize,
 ) -> Option<Vec<Vec<f64>>> {
     let views: Vec<_> = bands.iter().map(|&b| src.index_axis(Axis(0), b)).collect();
     let channels: Vec<_> = views.iter().map(|v| v.as_slice()).collect::<Option<_>>()?;
@@ -728,14 +746,16 @@ fn sample_bands<T: Copy + Into<f64>>(
         Some(m) => Some(m.as_slice()?),
         None => None,
     };
-    let n = src.shape()[1] * src.shape()[2];
-    let mut values: Vec<Vec<f64>> = (0..bands.len()).map(|_| Vec::with_capacity(k)).collect();
+    let pixel_count = src.shape()[1] * src.shape()[2];
+    let mut values: Vec<Vec<f64>> = (0..bands.len())
+        .map(|_| Vec::with_capacity(sample_count))
+        .collect();
     let mut tuple = vec![0.; bands.len()];
-    for i in 0..k {
-        let index = if k == 1 {
-            (n - 1) / 2
+    for i in 0..sample_count {
+        let index = if sample_count == 1 {
+            (pixel_count - 1) / 2
         } else {
-            ((i as u64) * (n as u64 - 1) / (k as u64 - 1)) as usize
+            ((i as u64) * (pixel_count as u64 - 1) / (sample_count as u64 - 1)) as usize
         };
         if mask.is_some_and(|m| !m[index]) {
             continue;
@@ -853,12 +873,12 @@ mod tests {
                 assert_eq!(
                     style
                         .raster
-                        .compact()
+                        .compacted()
                         .render(&actual, None, TileFormat::Png)
                         .unwrap(),
                     style
                         .raster
-                        .compact()
+                        .compacted()
                         .render(&expected, None, TileFormat::Png)
                         .unwrap()
                 );
@@ -881,8 +901,8 @@ mod tests {
             let transfer = Transfer::Range(lo, hi);
             let check = |v: f64| {
                 assert_eq!(
-                    range_byte(v, range),
-                    byte(transfer.apply(v, false).unwrap()),
+                    quantize_range_u8(v, range),
+                    quantize_u8(transfer.apply(v, false).unwrap()),
                     "{lo}..{hi}, {v}"
                 )
             };
@@ -1029,7 +1049,7 @@ mod tests {
             for transparent in [false, true] {
                 for nodata in [None, Some(7.)] {
                     let mut plan = (*style.raster).clone();
-                    plan.transparent = transparent;
+                    plan.mask_out_of_range = transparent;
                     plan.opacity = 0.5;
                     let mut generic = plan.clone();
                     for tokens in &mut generic.inputs {
@@ -1086,7 +1106,7 @@ mod tests {
                 if range == "127,127" {
                     plan.stretch = Stretch::Resolved(vec![Transfer::Range(127., 127.); 3]);
                 }
-                plan.transparent = transparent;
+                plan.mask_out_of_range = transparent;
                 plan.opacity = opacity;
                 let mut generic = plan.clone();
                 for tokens in &mut generic.inputs {
@@ -1353,7 +1373,7 @@ mod tests {
                     r.feed(&image).unwrap();
                 } else {
                     reducer = Some(
-                        Reducer::new_raster(config.selection(), config.rank)
+                        Reducer::with_rank_channel(config.selection(), config.rank_channel_index)
                             .feed(&image)
                             .unwrap(),
                     );

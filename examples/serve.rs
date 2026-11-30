@@ -15,7 +15,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use async_geotiff::error::AgResult;
-use async_geotiff::io::{BlockCache, CacheConfig, CogReader, ReaderConfig};
+use async_geotiff::io::{BlockCache, BlockCacheConfig, CogReader, ReaderConfig};
 #[cfg(feature = "stac")]
 use async_geotiff::mosaic::StacSource;
 use async_geotiff::mosaic::{HttpAccessPolicy, MosaicJsonSource, MosaicTiler};
@@ -27,7 +27,7 @@ use axum::{response::Html, routing::get};
 mod server;
 
 struct ServerRuntimeConfig {
-    block_cache: CacheConfig,
+    block_cache: BlockCacheConfig,
     reader: ReaderConfig,
     tiler: TilerConfig,
     slow_tile_ms: Option<u64>,
@@ -74,7 +74,7 @@ impl ServerRuntimeConfig {
     }
 
     fn from_env_values(mut get: impl FnMut(&str) -> Option<String>) -> Result<Self, String> {
-        let mut block_cache = CacheConfig::default();
+        let mut block_cache = BlockCacheConfig::default();
         let mut reader = ReaderConfig::default();
         let mut tiler = TilerConfig::default();
 
@@ -244,10 +244,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let stac_demo = StacDemoConfig::from_env()?;
     let block_cache = Arc::new(BlockCache::new(runtime.block_cache));
 
-    let (default_tiler, view) = if let Some(u) = url.as_deref() {
-        let cfg = runtime.reader_config(u.to_string(), Arc::clone(&block_cache));
-        let reader = CogReader::builder().reader_config(cfg).open_http(u).await?;
-        let v = default_view(&reader).unwrap_or(DefaultView {
+    let (default_tiler, view) = if let Some(cog_url) = url.as_deref() {
+        let reader_config = runtime.reader_config(cog_url.to_string(), Arc::clone(&block_cache));
+        let reader = CogReader::builder()
+            .reader_config(reader_config)
+            .open_http(cog_url)
+            .await?;
+        let default_view = default_view(&reader).unwrap_or(DefaultView {
             center_lon: 0.0,
             center_lat: 0.0,
             zoom: 2.0,
@@ -257,7 +260,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Arc::new(reader),
                 runtime.tiler_config(),
             ))),
-            v,
+            default_view,
         )
     } else {
         (
@@ -673,7 +676,7 @@ mod tests {
             Some(std::path::PathBuf::from("tests/fixtures")),
             vec![data_name.to_string()],
             "http://127.0.0.1:0",
-            Arc::new(BlockCache::new(CacheConfig::default())),
+            Arc::new(BlockCache::new(BlockCacheConfig::default())),
         );
         let (data_base, data_task) = serve_test_router(server::router(data_state)).await;
         let requests = Arc::new(tokio::sync::Mutex::new(Vec::new()));
@@ -704,7 +707,7 @@ mod tests {
             None,
             Vec::new(),
             "http://127.0.0.1:0",
-            Arc::new(BlockCache::new(CacheConfig::default())),
+            Arc::new(BlockCache::new(BlockCacheConfig::default())),
         )
         .with_stac_mosaic(Arc::new(mosaic));
         for query in [
@@ -748,11 +751,11 @@ mod tests {
         .await
         .unwrap();
         let tiler = Tiler::new(Arc::new(reader));
-        let [w, s, e, n] = tiler.wgs84_bounds().unwrap();
+        let [west, south, east, north] = tiler.wgs84_bounds().unwrap();
         let zoom = 14;
         let grid = 2_f64.powi(zoom);
-        let x = (((w + e) / 2.0 + 180.0) / 360.0 * grid).floor() as u32;
-        let lat = ((s + n) / 2.0).to_radians();
+        let x = (((west + east) / 2.0 + 180.0) / 360.0 * grid).floor() as u32;
+        let lat = ((south + north) / 2.0).to_radians();
         let y = ((1.0 - (lat.tan() + 1.0 / lat.cos()).ln() / std::f64::consts::PI) / 2.0 * grid)
             .floor() as u32;
         let state = server::AppState::new(
@@ -760,7 +763,7 @@ mod tests {
             None,
             vec![],
             "http://127.0.0.1:0",
-            Arc::new(BlockCache::new(CacheConfig::default())),
+            Arc::new(BlockCache::new(BlockCacheConfig::default())),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());

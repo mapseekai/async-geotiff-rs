@@ -9,14 +9,14 @@ use serde_json::{json, Value};
 #[test]
 fn json_and_q3_share_validation_broadcast_and_pixel_results() {
     let document = json!({"version":"3.0","renderer":{"type":"rgb","bidx":[3,2,1]},"stretch":{"method":"linear","rescale":[[0,100]]}});
-    let sdk = RasterStyle::from_json(&document.to_string()).unwrap();
-    let query = raster_style::encode_query(&sdk).unwrap();
-    let json = TileStyle::from_raster_style(&sdk).unwrap();
+    let raster_style = RasterStyle::from_json(&document.to_string()).unwrap();
+    let query = raster_style::encode_query(&raster_style).unwrap();
+    let tile_style = TileStyle::from_raster_style(&raster_style).unwrap();
     assert_eq!(
         TileStyle::from_raster_query(&query)
             .unwrap()
             .raster_style_json(),
-        json.raster_style_json()
+        tile_style.raster_style_json()
     );
     assert_eq!(pixels(document, &[0., 50., 100.]), [255, 128, 0, 255]);
     // Integer-valued JSON floats and Q3 numbers are legal in the SDK.
@@ -61,23 +61,23 @@ fn unsupported_fields_and_ambiguous_transport_fail_closed() {
 
 #[tokio::test]
 async fn compile_cache_separates_protocol_options() {
-    let a =
+    let style_a =
         TileStyle::from_json(r#"{"version":"3.0","renderer":{"type":"gray","bidx":[1]}}"#).unwrap();
-    let b = TileStyle::from_json(
+    let style_b = TileStyle::from_json(
         r#"{"version":"3.0","renderer":{"type":"gray","bidx":[1]},"opacity":0.5}"#,
     )
     .unwrap();
-    let x = async_geotiff::style::params::compile_cached(&a)
+    let compiled_a = async_geotiff::style::tile_style::compile_cached(&style_a)
         .await
         .unwrap();
-    let y = async_geotiff::style::params::compile_cached(&b)
+    let compiled_b = async_geotiff::style::tile_style::compile_cached(&style_b)
         .await
         .unwrap();
-    assert!(!std::sync::Arc::ptr_eq(&x, &y));
-    let z = async_geotiff::style::params::compile_cached(&a)
+    assert!(!std::sync::Arc::ptr_eq(&compiled_a, &compiled_b));
+    let cached_a = async_geotiff::style::tile_style::compile_cached(&style_a)
         .await
         .unwrap();
-    assert!(std::sync::Arc::ptr_eq(&x, &z));
+    assert!(std::sync::Arc::ptr_eq(&compiled_a, &cached_a));
 }
 
 #[test]

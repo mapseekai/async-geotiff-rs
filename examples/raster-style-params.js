@@ -1,8 +1,8 @@
-function rasterStyleParams(params, controls, datasetBands, {extensions = [], fields = {}} = {}) {
+function applyRasterStyleParams(params, controls, datasetBandCount, {extensions = [], fields = {}} = {}) {
   params.set("version", "3.0");
   const expression = params.get("expression");
   if (!expression && !params.has("bidx")) {
-    const bands = controls.colormap.value || datasetBands < 3 ? [1] : [1, 2, 3];
+    const bands = controls.colormap.value || datasetBandCount < 3 ? [1] : [1, 2, 3];
     for (const band of bands) params.append("bidx", String(band));
   }
   const count = expression ? expression.split(";").length : params.getAll("bidx").length;

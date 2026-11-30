@@ -11,7 +11,7 @@ use crate::{
     error::{AgError, AgResult},
     io::CogReader,
     request::RequestContext,
-    resource::WorkBudget,
+    work_budget::WorkBudget,
 };
 use std::sync::{Arc, OnceLock};
 use tokio::sync::OnceCell;
@@ -27,7 +27,7 @@ enum Cached {
 }
 type Cache = moka::future::Cache<String, Arc<Entry>>;
 
-async fn entry(cache: &Cache, key: String, payload_bytes: usize) -> Arc<Entry> {
+async fn get_or_insert_entry(cache: &Cache, key: String, payload_bytes: usize) -> Arc<Entry> {
     let bytes = (payload_bytes + key.len() * 2 + 1024).min(u32::MAX as usize) as u32;
     cache
         .get_with(key, async move {
@@ -60,10 +60,10 @@ pub(crate) async fn resolve(
             .weigher(|_: &String, entry: &Arc<Entry>| entry.bytes)
             .build()
     });
-    let identities: Vec<_> = readers.iter().map(|r| r.statistics_identity()).collect();
+    let identities: Vec<_> = readers.iter().map(|r| r.statistics_id()).collect();
     let source_key = serde_json::to_string(&(mosaic, &style.raster.statistics_key, identities))
         .expect("string cache key");
-    let k = style
+    let sample_count = style
         .raster
         .statistics
         .sample_size
@@ -75,17 +75,18 @@ pub(crate) async fn resolve(
             .expect("string cache key");
     // Include both native RGB LUT sizes even before lazy initialization.
     let transfer_bytes = if matches!(style.raster.stretch, Stretch::Histogram) {
-        k * channels * 16
+        sample_count * channels * 16
     } else {
         channels * 64
     } + 3 * (256 + 65536);
-    let transfer_entry = entry(cache, transfer_key, transfer_bytes).await;
+    let transfer_entry = get_or_insert_entry(cache, transfer_key, transfer_bytes).await;
     let resolved = transfer_entry
         .value
         .get_or_try_init(|| async {
             let sample_key =
                 serde_json::to_string(&("samples", &source_key)).expect("string cache key");
-            let sample_entry = entry(cache, sample_key, k * channels * 8).await;
+            let sample_entry =
+                get_or_insert_entry(cache, sample_key, sample_count * channels * 8).await;
             let samples = sample_entry
                 .value
                 .get_or_try_init(|| async {
@@ -100,14 +101,14 @@ pub(crate) async fn resolve(
             let samples = samples.clone();
             let work_bytes =
                 samples.iter().map(|v| v.len() as u64 * 32).sum::<u64>() + transfer_bytes as u64;
-            let ctx = context.with_work(budget.try_reserve(work_bytes)?);
+            let stage_context = context.with_work_reservation(budget.try_reserve(work_bytes)?);
             let raster = style.raster.clone();
             let permit = cpu.acquire().await?;
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                ctx.check()?;
+                stage_context.check()?;
                 let result = raster.resolve_samples(&samples)?;
-                ctx.check()?;
+                stage_context.check()?;
                 Ok::<_, AgError>(Cached::Transfers(Arc::new(result)))
             })
             .await
@@ -175,7 +176,7 @@ async fn compute(
     let retained_bytes = (GRID_SIZE as u64).pow(2) * (channels * 16 + 16);
     let scratch_bytes = grid_bytes - retained_bytes;
     #[allow(unused_mut)]
-    let mut context = context.with_work(budget.try_reserve(retained_bytes)?);
+    let mut context = context.with_work_reservation(budget.try_reserve(retained_bytes)?);
     #[cfg(feature = "mosaic")]
     let mut reducer: Option<
         crate::mosaic::selection::Reducer<crate::mosaic::selection::NonEmptyReducer>,
@@ -207,7 +208,7 @@ async fn compute(
         // that reservation with the decoder's much larger temporary buffers.
         let work = budget.try_reserve(bytes)?;
         let scratch = budget.try_reserve(scratch_bytes)?;
-        let stage_context = context.with_work(scratch.clone());
+        let stage_context = context.with_work_reservation(scratch.clone());
         if let Some(nodata) = style.nodata {
             Arc::make_mut(&mut image).nodata = Some(nodata);
         }
@@ -243,13 +244,14 @@ async fn compute(
                 .mosaic
                 .as_ref()
                 .expect("validated mosaic request");
-            let (selection, rank) = (config.selection(), config.rank);
+            let (selection, rank) = (config.selection(), config.rank_channel_index);
             // Median retains each input grid, so reserve that memory explicitly.
             if selection == crate::mosaic::PixelSelection::Median {
-                context = context
-                    .with_work(budget.try_reserve(channels * (GRID_SIZE as u64).pow(2) * 9)?);
+                context = context.with_work_reservation(
+                    budget.try_reserve(channels * (GRID_SIZE as u64).pow(2) * 9)?,
+                );
             }
-            let ctx = context.with_work(scratch.clone());
+            let ctx = context.with_work_reservation(scratch.clone());
             let permit = cpu.acquire().await?;
             reducer = Some(
                 tokio::task::spawn_blocking(move || {
@@ -259,7 +261,8 @@ async fn compute(
                         reducer.feed(&warped)?;
                         Ok(reducer)
                     } else {
-                        crate::mosaic::selection::Reducer::new_raster(selection, rank).feed(&warped)
+                        crate::mosaic::selection::Reducer::with_rank_channel(selection, rank)
+                            .feed(&warped)
                     }
                 })
                 .await
@@ -269,7 +272,7 @@ async fn compute(
         }
         single = Some(warped);
     }
-    let context = context.with_work(budget.try_reserve(scratch_bytes)?);
+    let context = context.with_work_reservation(budget.try_reserve(scratch_bytes)?);
     let raster = style.raster.clone();
     let permit = cpu.acquire().await?;
     tokio::task::spawn_blocking(move || {

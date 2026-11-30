@@ -24,21 +24,21 @@ pub fn tile_to_quadkey(z: u8, x: u32, y: u32) -> String {
 /// - `z >  quadkey_zoom` → the ancestor key (prefix of length `quadkey_zoom`).
 /// - `z <  quadkey_zoom` → prefix-match: caller unions all index keys that
 ///   start with the requested quadkey (returned as the prefix to match).
-pub enum QkLookup {
+pub enum QuadkeyLookup {
     /// Exact key OR ancestor key — look up this single key.
     Exact(String),
     /// Union every index key starting with this prefix.
     Prefix(String),
 }
 
-pub fn lookup(z: u8, x: u32, y: u32, quadkey_zoom: u8) -> QkLookup {
+pub fn lookup(z: u8, x: u32, y: u32, quadkey_zoom: u8) -> QuadkeyLookup {
     let qk = tile_to_quadkey(z, x, y);
     if z == quadkey_zoom {
-        QkLookup::Exact(qk)
+        QuadkeyLookup::Exact(qk)
     } else if z > quadkey_zoom {
-        QkLookup::Exact(qk[..quadkey_zoom as usize].to_string())
+        QuadkeyLookup::Exact(qk[..quadkey_zoom as usize].to_string())
     } else {
-        QkLookup::Prefix(qk)
+        QuadkeyLookup::Prefix(qk)
     }
 }
 
@@ -56,15 +56,15 @@ mod tests {
     #[test]
     fn lookup_dispatch() {
         match lookup(8, 12, 34, 8) {
-            QkLookup::Exact(k) => assert_eq!(k.len(), 8),
+            QuadkeyLookup::Exact(k) => assert_eq!(k.len(), 8),
             _ => panic!("z==zoom must be Exact"),
         }
         match lookup(10, 12, 34, 8) {
-            QkLookup::Exact(k) => assert_eq!(k.len(), 8), // ancestor truncated
+            QuadkeyLookup::Exact(k) => assert_eq!(k.len(), 8), // ancestor truncated
             _ => panic!("z>zoom must be Exact ancestor"),
         }
         match lookup(5, 12, 34, 8) {
-            QkLookup::Prefix(k) => assert_eq!(k.len(), 5),
+            QuadkeyLookup::Prefix(k) => assert_eq!(k.len(), 5),
             _ => panic!("z<zoom must be Prefix"),
         }
     }

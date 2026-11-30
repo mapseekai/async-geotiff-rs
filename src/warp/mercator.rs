@@ -23,7 +23,7 @@
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
 /// Equatorial radius used by EPSG:3857 (spherical Mercator on WGS-84 datum).
-const R: f64 = 6_378_137.0;
+const EARTH_RADIUS_M: f64 = 6_378_137.0;
 const DEG_TO_RAD: f64 = PI / 180.0;
 const RAD_TO_DEG: f64 = 180.0 / PI;
 
@@ -32,8 +32,8 @@ const RAD_TO_DEG: f64 = 180.0 / PI;
 /// Inputs are interpreted in PROJ's `new_known_crs("EPSG:4326", ...)` axis
 /// order, i.e. `(x = lon, y = lat)` — which `crs.rs` already documents and
 /// the rest of the codebase already follows.
-pub fn lonlat_to_mercator(pts: &mut [(f64, f64)]) {
-    for p in pts.iter_mut() {
+pub fn lonlat_to_mercator(points: &mut [(f64, f64)]) {
+    for p in points.iter_mut() {
         let lon = p.0;
         let lat = p.1;
         if !lon.is_finite() || !lat.is_finite() || lat.abs() >= 90.0 {
@@ -41,18 +41,18 @@ pub fn lonlat_to_mercator(pts: &mut [(f64, f64)]) {
             continue;
         }
         let lat_rad = lat * DEG_TO_RAD;
-        p.0 = R * lon * DEG_TO_RAD;
-        p.1 = R * (FRAC_PI_4 + lat_rad * 0.5).tan().ln();
+        p.0 = EARTH_RADIUS_M * lon * DEG_TO_RAD;
+        p.1 = EARTH_RADIUS_M * (FRAC_PI_4 + lat_rad * 0.5).tan().ln();
     }
 }
 
 /// In-place batch conversion `(x_m, y_m) → (lon°, lat°)` (3857 → 4326).
-pub fn mercator_to_lonlat(pts: &mut [(f64, f64)]) {
-    for p in pts.iter_mut() {
+pub fn mercator_to_lonlat(points: &mut [(f64, f64)]) {
+    for p in points.iter_mut() {
         let x = p.0;
         let y = p.1;
-        p.0 = (x / R) * RAD_TO_DEG;
-        p.1 = (2.0 * (y / R).exp().atan() - FRAC_PI_2) * RAD_TO_DEG;
+        p.0 = (x / EARTH_RADIUS_M) * RAD_TO_DEG;
+        p.1 = (2.0 * (y / EARTH_RADIUS_M).exp().atan() - FRAC_PI_2) * RAD_TO_DEG;
     }
 }
 
@@ -73,7 +73,7 @@ mod tests {
     fn equator_x_scales_with_lon() {
         let mut pts = [(180.0, 0.0)];
         lonlat_to_mercator(&mut pts);
-        assert_relative_eq!(pts[0].0, R * PI, epsilon = 1e-6);
+        assert_relative_eq!(pts[0].0, EARTH_RADIUS_M * PI, epsilon = 1e-6);
         assert_relative_eq!(pts[0].1, 0.0, epsilon = 1e-6);
     }
 
@@ -81,8 +81,8 @@ mod tests {
     fn polar_coordinates_are_not_clipped_to_tile_extent() {
         let mut pts = [(0.0, 89.9), (0.0, -89.9)];
         lonlat_to_mercator(&mut pts);
-        assert!(pts[0].1 > R * PI);
-        assert!(pts[1].1 < -R * PI);
+        assert!(pts[0].1 > EARTH_RADIUS_M * PI);
+        assert!(pts[1].1 < -EARTH_RADIUS_M * PI);
         mercator_to_lonlat(&mut pts);
         assert_relative_eq!(pts[0].1, 89.9, epsilon = 1e-9);
         assert_relative_eq!(pts[1].1, -89.9, epsilon = 1e-9);
@@ -148,11 +148,11 @@ mod tests {
         let p = Proj::new_known_crs("EPSG:3857", "EPSG:4326", None).unwrap();
         let mut samples = vec![
             (0.0, 0.0),
-            (R * PI, R * PI / 2.0),
+            (EARTH_RADIUS_M * PI, EARTH_RADIUS_M * PI / 2.0),
             (-1e7, 5e6),
             (2e6, -3e6),
-            (0.0, 2.0 * R * PI),
-            (0.0, -2.0 * R * PI),
+            (0.0, 2.0 * EARTH_RADIUS_M * PI),
+            (0.0, -2.0 * EARTH_RADIUS_M * PI),
         ];
         let mut expected = samples.clone();
         p.convert_array(&mut expected).unwrap();

@@ -33,7 +33,7 @@ async fn point_selects_output_bands_after_alpha_promotion() {
                 .unwrap()
                 .unwrap();
             assert_eq!(value.values, expected, "ExtraSamples={extra_samples:?}");
-            assert_eq!(value.valid, col != 0 || extra_samples.is_empty());
+            assert_eq!(value.is_valid, col != 0 || extra_samples.is_empty());
         }
         let last = expected.len() as u32;
         let value = reader
@@ -71,14 +71,14 @@ async fn point_preserves_alpha_when_independent_mask_takes_precedence() {
             .unwrap()
             .unwrap();
         assert_eq!(value.values, vec![3.0, 7.0, 11.0, alpha]);
-        assert_eq!(value.valid, valid);
+        assert_eq!(value.is_valid, valid);
         let alpha_value = reader
             .point(col as f64 + 0.5, -0.5, reader.src_crs(), &[4])
             .await
             .unwrap()
             .unwrap();
         assert_eq!(alpha_value.values, vec![alpha]);
-        assert_eq!(alpha_value.valid, valid);
+        assert_eq!(alpha_value.is_valid, valid);
     }
     assert!(reader
         .point(0.5, -0.5, reader.src_crs(), &[5])
@@ -93,8 +93,8 @@ async fn point_masks_infinite_nodata() {
     let mut ifd = 8;
     while ifd != 0 {
         let entries = u16::from_le_bytes(bytes[ifd..ifd + 2].try_into().unwrap()) as usize;
-        let mut offsets = (0, 0);
-        let mut counts = 0;
+        let mut tile_offsets = (0, 0);
+        let mut tile_byte_counts = 0;
         for index in 0..entries {
             let entry = ifd + 2 + 12 * index;
             let tag = u16::from_le_bytes(bytes[entry..entry + 2].try_into().unwrap());
@@ -103,13 +103,13 @@ async fn point_masks_infinite_nodata() {
             match tag {
                 258 | 339 => {
                     let field: u16 = if tag == 258 { 32 } else { 3 };
-                    for b in 0..count {
-                        bytes[value + 2 * b..value + 2 * b + 2]
+                    for band_index in 0..count {
+                        bytes[value + 2 * band_index..value + 2 * band_index + 2]
                             .copy_from_slice(&field.to_le_bytes());
                     }
                 }
-                324 => offsets = (if count == 1 { entry + 8 } else { value }, count),
-                325 => counts = if count == 1 { entry + 8 } else { value },
+                324 => tile_offsets = (if count == 1 { entry + 8 } else { value }, count),
+                325 => tile_byte_counts = if count == 1 { entry + 8 } else { value },
                 42113 => {
                     bytes[entry + 4..entry + 8].copy_from_slice(&4u32.to_le_bytes());
                     bytes[entry + 8..entry + 12].copy_from_slice(b"inf\0");
@@ -117,17 +117,17 @@ async fn point_masks_infinite_nodata() {
                 _ => {}
             }
         }
-        for tile in 0..offsets.1 {
-            let offset = u32_at(&bytes, offsets.0 + 4 * tile) as usize;
-            let len = u32_at(&bytes, counts + 4 * tile) as usize;
+        for tile in 0..tile_offsets.1 {
+            let offset = u32_at(&bytes, tile_offsets.0 + 4 * tile) as usize;
+            let len = u32_at(&bytes, tile_byte_counts + 4 * tile) as usize;
             let data: Vec<u8> = bytes[offset..offset + len]
                 .iter()
                 .flat_map(|&v| if v == 0 { f32::INFINITY } else { f32::from(v) }.to_le_bytes())
                 .collect();
             let new_offset = bytes.len() as u32;
-            bytes[offsets.0 + 4 * tile..offsets.0 + 4 * tile + 4]
+            bytes[tile_offsets.0 + 4 * tile..tile_offsets.0 + 4 * tile + 4]
                 .copy_from_slice(&new_offset.to_le_bytes());
-            bytes[counts + 4 * tile..counts + 4 * tile + 4]
+            bytes[tile_byte_counts + 4 * tile..tile_byte_counts + 4 * tile + 4]
                 .copy_from_slice(&(data.len() as u32).to_le_bytes());
             bytes.extend(data);
         }
@@ -145,13 +145,13 @@ async fn point_masks_infinite_nodata() {
         .unwrap()
         .unwrap();
     assert_eq!(value.values, vec![f64::INFINITY]);
-    assert!(!value.valid);
+    assert!(!value.is_valid);
     assert!(
         reader
             .point(-179.0, 89.0, &Crs::epsg(4326), &[2])
             .await
             .unwrap()
             .unwrap()
-            .valid
+            .is_valid
     );
 }

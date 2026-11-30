@@ -50,32 +50,32 @@ def main():
             time.sleep(0.05)
         stdout.seek(0)
         stderr.seek(0)
-        output, errors = stdout.read(), stderr.read()
+        output, stderr_text = stdout.read(), stderr.read()
     if process.returncode:
-        raise SystemExit(f"workload failed ({process.returncode}):\n{errors}\n{output}")
-    elapsed = time.monotonic() - started
-    peak_rss = usage.ru_maxrss if platform.system() == "Darwin" else usage.ru_maxrss * 1024
-    def capture(*cmd):
-        return subprocess.check_output(cmd, text=True).strip()
+        raise SystemExit(f"workload failed ({process.returncode}):\n{stderr_text}\n{output}")
+    elapsed_seconds = time.monotonic() - started
+    peak_rss_bytes = usage.ru_maxrss if platform.system() == "Darwin" else usage.ru_maxrss * 1024
+    def capture_stdout(*cmd_args):
+        return subprocess.check_output(cmd_args, text=True).strip()
     report = {
         "measured_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "platform": platform.platform(), "machine": platform.machine(),
-        "logical_cpus": os.cpu_count(), "rustc": capture("rustc", "-Vv"),
-        "git_head": capture("git", "rev-parse", "HEAD"),
-        "git_status_porcelain": capture("git", "status", "--porcelain"),
+        "logical_cpus": os.cpu_count(), "rustc": capture_stdout("rustc", "-Vv"),
+        "git_head": capture_stdout("git", "rev-parse", "HEAD"),
+        "git_status_porcelain": capture_stdout("git", "status", "--porcelain"),
         "binary": str(binary), "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
         "profile_label": args.profile, "features": "default + mosaic", "command": command,
         "fixture_sha256": hashlib.sha256((root / "tests/fixtures/rgb_deflate.tif").read_bytes()).hexdigest(),
         "zlib_runtime": zlib.ZLIB_RUNTIME_VERSION,
-        "peak_rss_bytes": peak_rss, "rss_method": "wait4 child ru_maxrss (Darwin bytes; Linux KiB converted)",
-        "process_wall_seconds": elapsed,
+        "peak_rss_bytes": peak_rss_bytes, "rss_method": "wait4 child ru_maxrss (Darwin bytes; Linux KiB converted)",
+        "process_wall_seconds": elapsed_seconds,
         "process_user_seconds": usage.ru_utime, "process_system_seconds": usage.ru_stime,
-        "workload": json.loads(output), "stderr": errors,
+        "workload": json.loads(output), "stderr": stderr_text,
         "limits": "Synthetic 64x64 Deflate source; local loopback with injected delay; one bounded run, not production capacity or a memory proof.",
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n")
-    print(f"Saved {args.output}; peak RSS {peak_rss / 1024**2:.2f} MiB")
+    print(f"Saved {args.output}; peak RSS {peak_rss_bytes / 1024**2:.2f} MiB")
     for result in report["workload"]["results"]:
         print(result["scenario"], result.get("latency_ms", "bounded-resource observation"))
 

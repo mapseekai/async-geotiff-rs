@@ -74,14 +74,14 @@ impl HttpAccessPolicy {
     }
 
     /// Permit (or forbid) plaintext `http://` asset URLs.
-    pub fn allow_http(mut self, yes: bool) -> Self {
-        self.allow_http = yes;
+    pub fn allow_http(mut self, allowed: bool) -> Self {
+        self.allow_http = allowed;
         self
     }
 
     /// Also block RFC-1918 / unique-local private ranges (internal networks).
-    pub fn block_private(mut self, yes: bool) -> Self {
-        self.block_private = yes;
+    pub fn block_private(mut self, blocked: bool) -> Self {
+        self.block_private = blocked;
         self
     }
 
@@ -93,7 +93,7 @@ impl HttpAccessPolicy {
     }
 
     /// Returns a reason string if `ip` is blocked by this policy, else `None`.
-    fn ip_blocked(&self, ip: IpAddr) -> Option<&'static str> {
+    fn block_reason(&self, ip: IpAddr) -> Option<&'static str> {
         // Normalize v4-mapped v6 (`::ffff:a.b.c.d`) to v4 so the v4 checks
         // can't be dodged by wrapping the address.
         let ip = match ip {
@@ -142,8 +142,9 @@ pub(crate) async fn validate_http_url(
     url: &str,
     policy: &HttpAccessPolicy,
 ) -> AgResult<Vec<std::net::SocketAddr>> {
-    let u = url::Url::parse(url).map_err(|e| AgError::Mosaic(format!("invalid asset url: {e}")))?;
-    match u.scheme() {
+    let parsed =
+        url::Url::parse(url).map_err(|e| AgError::Mosaic(format!("invalid asset url: {e}")))?;
+    match parsed.scheme() {
         "https" => {}
         "http" if policy.allow_http => {}
         "http" => {
@@ -158,11 +159,11 @@ pub(crate) async fn validate_http_url(
         }
     }
 
-    let ips: Vec<IpAddr> = match u.host() {
+    let ips: Vec<IpAddr> = match parsed.host() {
         Some(url::Host::Ipv4(a)) => vec![IpAddr::V4(a)],
         Some(url::Host::Ipv6(a)) => vec![IpAddr::V6(a)],
         Some(url::Host::Domain(d)) => {
-            let port = u.port_or_known_default().unwrap_or(443);
+            let port = parsed.port_or_known_default().unwrap_or(443);
             let hostname = d.to_string();
             // Fail closed, and pass these exact addresses to the connector.
             static DNS_LIMITER: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
@@ -186,17 +187,17 @@ pub(crate) async fn validate_http_url(
             "asset host DNS returned no addresses".into(),
         ));
     }
-    let allowlisted = u.host_str().is_some_and(|host| {
+    let is_allowlisted = parsed.host_str().is_some_and(|host| {
         policy
             .allow_hosts
             .iter()
             .any(|h| h.eq_ignore_ascii_case(host))
     });
     for &ip in &ips {
-        if allowlisted {
+        if is_allowlisted {
             continue;
         }
-        if let Some(reason) = policy.ip_blocked(ip) {
+        if let Some(reason) = policy.block_reason(ip) {
             return Err(AgError::Mosaic(format!(
                 "asset host resolves to blocked {reason}"
             )));
@@ -204,7 +205,7 @@ pub(crate) async fn validate_http_url(
     }
     Ok(ips
         .into_iter()
-        .map(|ip| std::net::SocketAddr::new(ip, u.port_or_known_default().unwrap_or(443)))
+        .map(|ip| std::net::SocketAddr::new(ip, parsed.port_or_known_default().unwrap_or(443)))
         .collect())
 }
 
@@ -349,7 +350,7 @@ mod tests {
     mod dns_failure {
         use super::*;
         #[tokio::test]
-        async fn audit_dns_failure_is_closed() {
+        async fn dns_failure_fails_closed() {
             assert!(validate_http_url(
                 "https://no-such-host.invalid/x.tif",
                 &HttpAccessPolicy::default()

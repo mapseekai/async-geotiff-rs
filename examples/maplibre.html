@@ -396,7 +396,7 @@
           .forEach((item) => params.append(name, item));
       }
 
-      let datasetBands = 1;
+      let datasetBandCount = 1;
       function tileParams() {
         const params = new URLSearchParams();
         params.set("mode", isMosaic() ? "mosaic" : "single");
@@ -422,14 +422,14 @@
         }
         params.set("resampling", controls.resampling.value);
         params.set("reproject", controls.resampling.value);
-        if (!isMosaic()) return rasterStyleParams(params, controls, datasetBands);
+        if (!isMosaic()) return applyRasterStyleParams(params, controls, datasetBandCount);
 
         const mosaic = {pixel_selection: controls.pixelSelection.value};
         if (["highest", "lowest"].includes(mosaic.pixel_selection)) {
           mosaic.rank_channel = Number(controls.rankChannel.value || "1");
         }
         mosaic.stage = controls.stage.value;
-        return rasterStyleParams(params, controls, datasetBands, {
+        return applyRasterStyleParams(params, controls, datasetBandCount, {
           extensions: ["https://mapseekai.github.io/raster-style/extensions/raster/mosaic/v1.0.0/schema.json"],
           fields: {"raster:mosaic": mosaic}
         });
@@ -568,8 +568,8 @@
             opt.textContent = fmt.label;
             controls.format.appendChild(opt);
           }
-          const has = formats.some((f) => f.value === wanted);
-          controls.format.value = has ? wanted : "png";
+          const hasWantedFormat = formats.some((f) => f.value === wanted);
+          controls.format.value = hasWantedFormat ? wanted : "png";
           document.getElementById("style-form").requestSubmit();
         } catch (err) {
           console.warn("format list unavailable", err);
@@ -623,7 +623,7 @@
           }
           const bands = Number(r.headers.get("x-raster-bands"));
           if (Number.isInteger(bands) && bands > 0) {
-            datasetBands = bands;
+            datasetBandCount = bands;
             if (bands < 3 && controls.bidx.value.replace(/\s/g, "") === "1,2,3") {
               controls.bidx.value = "";
               const note = document.getElementById("band-note");

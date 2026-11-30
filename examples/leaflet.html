@@ -203,8 +203,8 @@
       // Path extension and Raster Style raster:tile.format must agree.
       const TILE_BASE = "/tiles/WebMercatorQuad/{z}/{x}/{y}";
       let styleVersion = 0;
-      let rasterReady = false;
-      const c = {
+      let isRasterReady = false;
+      const controls = {
         dataset: document.getElementById("dataset"),
         basemap: document.getElementById("basemap"),
         colormap: document.getElementById("colormap"),
@@ -247,43 +247,43 @@
       let rgbPresetPending = pageParams.getAll("bidx").join(",").replace(/\s/g, "") === "1,2,3";
 
       function isExpressionMode() {
-        return Boolean(c.expression.value.trim());
+        return Boolean(controls.expression.value.trim());
       }
 
       function syncExpressionUi() {
         const active = isExpressionMode();
-        c.bidx.disabled = active;
+        controls.bidx.disabled = active;
       }
 
       function syncStretchUi() {
-        c.rescale.disabled = c.stretch.value !== "linear";
+        controls.rescale.disabled = controls.stretch.value !== "linear";
         for (const [field, method] of [["percentiles", "percentile"], ["stddev", "stddev"], ["curves", "curve"]]) {
-          c[field].disabled = c.stretch.value !== method;
-          document.getElementById(`${field}-field`).hidden = c[field].disabled;
+          controls[field].disabled = controls.stretch.value !== method;
+          document.getElementById(`${field}-field`).hidden = controls[field].disabled;
         }
       }
 
       function restorePageParams() {
         if (requestedDataset !== null) {
-          c.dataset.add(new Option(requestedDataset, requestedDataset, true, true));
+          controls.dataset.add(new Option(requestedDataset, requestedDataset, true, true));
         }
-        c.colormap.value = pageParams.get("colormap_name") ?? "";
-        c.bidx.value = pageParams.getAll("bidx").join(",");
+        controls.colormap.value = pageParams.get("colormap_name") ?? "";
+        controls.bidx.value = pageParams.getAll("bidx").join(",");
         const rescale = pageParams.getAll("rescale");
-        if (rescale.length) c.rescale.value = rescale.join(";");
-        c.stretch.value = pageParams.get("method") ?? "none";
+        if (rescale.length) controls.rescale.value = rescale.join(";");
+        controls.stretch.value = pageParams.get("method") ?? "none";
       for (const field of ["percentiles", "stddev", "curves"]) {
         const value = pageParams.get(field);
-        if (value !== null) c[field].value = value;
+        if (value !== null) controls[field].value = value;
       }
-        c.opacity.value = pageParams.get("opacity") ?? "1";
-        for (const control of [c.resampling, c.tilesize]) {
-          const value = control === c.tilesize ? (tileOptions.tilesize === undefined ? null : String(tileOptions.tilesize)) : pageParams.get(control.name);
+        controls.opacity.value = pageParams.get("opacity") ?? "1";
+        for (const control of [controls.resampling, controls.tilesize]) {
+          const value = control === controls.tilesize ? (tileOptions.tilesize === undefined ? null : String(tileOptions.tilesize)) : pageParams.get(control.name);
           if (value !== null && [...control.options].some((option) => option.value === value)) {
             control.value = value;
           }
         }
-        c.expression.value = pageParams.get("expression") ?? "";
+        controls.expression.value = pageParams.get("expression") ?? "";
         syncStretchUi();
         syncExpressionUi();
       }
@@ -292,56 +292,56 @@
 
       function applyNdvi() {
         automaticStretch = false;
-        c.expression.value = "(b5-b4)/(b5+b4)";
-        c.bidx.value = "";
-        c.stretch.value = "linear";
-        c.rescale.value = "-1,1";
-        c.colormap.value = "viridis";
+        controls.expression.value = "(b5-b4)/(b5+b4)";
+        controls.bidx.value = "";
+        controls.stretch.value = "linear";
+        controls.rescale.value = "-1,1";
+        controls.colormap.value = "viridis";
         syncStretchUi();
         syncExpressionUi();
         document.getElementById("style-form").requestSubmit();
       }
 
-      function appendRepeated(p, name, value, sep) {
+      function appendRepeated(params, name, value, separator) {
         value
-          .split(sep)
-          .map((s) => s.trim())
+          .split(separator)
+          .map((item) => item.trim())
           .filter(Boolean)
-          .forEach((v) => p.append(name, v));
+          .forEach((item) => params.append(name, item));
       }
-      let datasetBands = 1;
+      let datasetBandCount = 1;
       function tileUrl() {
-        const p = new URLSearchParams();
-        if (c.dataset.value) p.set("dataset", c.dataset.value);
-        const expression = c.expression.value.trim();
-        if (expression) p.set("expression", expression);
-        else if (!(rgbPresetPending && c.bidx.value.replace(/\s/g, "") === "1,2,3")) appendRepeated(p, "bidx", c.bidx.value, ",");
-        if (c.stretch.value === "linear") {
-          appendRepeated(p, "rescale", c.rescale.value, ";");
+        const params = new URLSearchParams();
+        if (controls.dataset.value) params.set("dataset", controls.dataset.value);
+        const expression = controls.expression.value.trim();
+        if (expression) params.set("expression", expression);
+        else if (!(rgbPresetPending && controls.bidx.value.replace(/\s/g, "") === "1,2,3")) appendRepeated(params, "bidx", controls.bidx.value, ",");
+        if (controls.stretch.value === "linear") {
+          appendRepeated(params, "rescale", controls.rescale.value, ";");
         }
-        if (c.stretch.value === "percentile") p.set("percentiles", c.percentiles.value);
-        if (c.stretch.value === "stddev") p.set("stddev", c.stddev.value);
-        if (c.stretch.value === "curve") p.set("curves", c.curves.value);
-        if (c.colormap.value) p.set("colormap_name", c.colormap.value);
-        p.set("resampling", c.resampling.value);
-        p.set("reproject", c.resampling.value);
-        p.set("_v", String(styleVersion));
+        if (controls.stretch.value === "percentile") params.set("percentiles", controls.percentiles.value);
+        if (controls.stretch.value === "stddev") params.set("stddev", controls.stddev.value);
+        if (controls.stretch.value === "curve") params.set("curves", controls.curves.value);
+        if (controls.colormap.value) params.set("colormap_name", controls.colormap.value);
+        params.set("resampling", controls.resampling.value);
+        params.set("reproject", controls.resampling.value);
+        params.set("_v", String(styleVersion));
         // Match the path extension to the Raster Style format parameter.
-        const ext = (c.format.value || "png");
-        return `${ORIGIN}${TILE_BASE}.${ext}?${rasterStyleParams(p, c, datasetBands).toString().replace(/\+/g, "%20")}`;
+        const ext = (controls.format.value || "png");
+        return `${ORIGIN}${TILE_BASE}.${ext}?${applyRasterStyleParams(params, controls, datasetBandCount).toString().replace(/\+/g, "%20")}`;
       }
 
       const map = L.map("map", { center: [0, 0], zoom: 2 });
-      let zooming = false;
-      map.on("zoomstart", () => { zooming = true; });
-      map.on("zoomend", () => { zooming = false; });
+      let isZooming = false;
+      map.on("zoomstart", () => { isZooming = true; });
+      map.on("zoomend", () => { isZooming = false; });
       let baseLayer = null;
       function applyBasemap() {
         if (baseLayer) {
           map.removeLayer(baseLayer);
           baseLayer = null;
         }
-        if (c.basemap.value === "osm") {
+        if (controls.basemap.value === "osm") {
           baseLayer = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
             maxZoom: 19,
             attribution: "© OpenStreetMap",
@@ -354,7 +354,7 @@
       let cogLayer = null;
 
       function applyStyle() {
-        if (!rasterReady) return;
+        if (!isRasterReady) return;
         styleVersion += 1;
         // Recreating the layer drops Leaflet's tile cache so every zoom
         // level re-fetches with the new style.
@@ -367,38 +367,38 @@
       }
 
       async function flyToDataset() {
-        const ds = c.dataset.value;
+        const dataset = controls.dataset.value;
         try {
-          const r = await fetch(
-            `${ORIGIN}/bounds${ds ? `?dataset=${encodeURIComponent(ds)}` : ""}`,
+          const response = await fetch(
+            `${ORIGIN}/bounds${dataset ? `?dataset=${encodeURIComponent(dataset)}` : ""}`,
           );
-          if (!r.ok) return;
-          const b = await r.json();
+          if (!response.ok) return;
+          const bounds = await response.json();
           // Leaflet ignores fitBounds while a previous zoom is animating.
-          if (zooming) await new Promise((resolve) => map.once("zoomend", resolve));
-          if (c.dataset.value !== ds) return;
-          const defaultStretch = r.headers.get("x-raster-default-stretch");
+          if (isZooming) await new Promise((resolve) => map.once("zoomend", resolve));
+          if (controls.dataset.value !== dataset) return;
+          const defaultStretch = response.headers.get("x-raster-default-stretch");
           if (automaticStretch && ["none", "minmax"].includes(defaultStretch)) {
-            c.stretch.value = defaultStretch;
+            controls.stretch.value = defaultStretch;
             syncStretchUi();
           }
-          const bands = Number(r.headers.get("x-raster-bands"));
+          const bands = Number(response.headers.get("x-raster-bands"));
           if (Number.isInteger(bands) && bands > 0) {
-            datasetBands = bands;
-            if (bands < 3 && c.bidx.value.replace(/\s/g, "") === "1,2,3") {
-              c.bidx.value = "";
+            datasetBandCount = bands;
+            if (bands < 3 && controls.bidx.value.replace(/\s/g, "") === "1,2,3") {
+              controls.bidx.value = "";
               const note = document.getElementById("band-note");
               note.textContent = `${bands} band${bands === 1 ? "" : "s"}: RGB preset changed to Auto.`;
               note.hidden = false;
             }
             rgbPresetPending = false;
           }
-          if (Array.isArray(b) && b.length === 4 && b.every(Number.isFinite)) {
-            rasterReady = true;
+          if (Array.isArray(bounds) && bounds.length === 4 && bounds.every(Number.isFinite)) {
+            isRasterReady = true;
             map.fitBounds(
               [
-                [b[1], b[0]],
-                [b[3], b[2]],
+                [bounds[1], bounds[0]],
+                [bounds[3], bounds[2]],
               ],
               { padding: [40, 40], maxZoom: 19 },
             );
@@ -412,44 +412,44 @@
         e.preventDefault();
         applyStyle();
       });
-      c.basemap.addEventListener("change", applyBasemap);
+      controls.basemap.addEventListener("change", applyBasemap);
 
-      c.dataset.addEventListener("change", async () => {
-        rasterReady = false;
-        rgbPresetPending = c.bidx.value.replace(/\s/g, "") === "1,2,3";
+      controls.dataset.addEventListener("change", async () => {
+        isRasterReady = false;
+        rgbPresetPending = controls.bidx.value.replace(/\s/g, "") === "1,2,3";
         await flyToDataset();
         applyStyle();
       });
-      c.stretch.addEventListener("change", () => {
+      controls.stretch.addEventListener("change", () => {
         automaticStretch = false;
         syncStretchUi();
         applyStyle();
       });
-      c.tilesize.addEventListener("change", applyStyle);
-      c.format.addEventListener("change", applyStyle);
-      c.expression.addEventListener("change", syncExpressionUi);
-      c.ndvi.addEventListener("click", applyNdvi);
+      controls.tilesize.addEventListener("change", applyStyle);
+      controls.format.addEventListener("change", applyStyle);
+      controls.expression.addEventListener("change", syncExpressionUi);
+      controls.ndvi.addEventListener("click", applyNdvi);
       syncStretchUi();
       syncExpressionUi();
-      c.opacity.addEventListener("change", applyStyle);
+      controls.opacity.addEventListener("change", applyStyle);
 
       // List only formats this build can encode (PNG always; lossless WebP when the
       // server was started with --features webp,jpeg), so we never offer a
       // format that would 400.
       (async function loadFormats() {
         try {
-          const r = await fetch(`${ORIGIN}/formats`);
-          if (!r.ok) return;
-          const formats = await r.json();
+          const response = await fetch(`${ORIGIN}/formats`);
+          if (!response.ok) return;
+          const formats = await response.json();
           if (!Array.isArray(formats) || !formats.length) return;
-          c.format.innerHTML = "";
+          controls.format.innerHTML = "";
           for (const fmt of formats) {
-            const o = document.createElement("option");
-            o.value = fmt.value;
-            o.textContent = fmt.label;
-            c.format.appendChild(o);
+            const option = document.createElement("option");
+            option.value = fmt.value;
+            option.textContent = fmt.label;
+            controls.format.appendChild(option);
           }
-          c.format.value = [...c.format.options].some(
+          controls.format.value = [...controls.format.options].some(
             (option) => option.value === requestedFormat,
           )
             ? requestedFormat
@@ -462,18 +462,18 @@
 
       (async function init() {
         try {
-          const r = await fetch(`${ORIGIN}/datasets`);
-          if (!r.ok) return;
-          const names = await r.json();
+          const response = await fetch(`${ORIGIN}/datasets`);
+          if (!response.ok) return;
+          const names = await response.json();
           if (!Array.isArray(names)) return;
-          c.dataset.innerHTML = "";
-          for (const n of names) {
-            const o = document.createElement("option");
-            o.value = n;
-            o.textContent = n;
-            c.dataset.appendChild(o);
+          controls.dataset.innerHTML = "";
+          for (const name of names) {
+            const option = document.createElement("option");
+            option.value = name;
+            option.textContent = name;
+            controls.dataset.appendChild(option);
           }
-          c.dataset.value = names.includes(requestedDataset)
+          controls.dataset.value = names.includes(requestedDataset)
             ? requestedDataset
             : (names[0] ?? "");
           await flyToDataset();

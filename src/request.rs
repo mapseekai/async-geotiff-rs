@@ -77,7 +77,7 @@ impl RequestLimiter {
             _admission: Arc::new(permit),
             cancellation: RequestCancellation::default(),
             deadline,
-            work: Vec::new(),
+            work_reservations: Vec::new(),
             work_admission: None,
         };
         let _guard = CancelOnDrop(context.cancellation.clone());
@@ -153,8 +153,8 @@ pub(crate) struct RequestContext {
     _admission: Arc<OwnedSemaphorePermit>,
     cancellation: RequestCancellation,
     deadline: Instant,
-    work: Vec<crate::resource::WorkReservation>,
-    work_admission: Option<Arc<crate::resource::WorkAdmission>>,
+    work_reservations: Vec<crate::work_budget::WorkReservation>,
+    work_admission: Option<Arc<crate::work_budget::WorkAdmission>>,
 }
 
 impl RequestContext {
@@ -179,7 +179,7 @@ impl RequestContext {
         result
     }
 
-    pub(crate) fn with_work_admission(&self, admission: crate::resource::WorkAdmission) -> Self {
+    pub(crate) fn with_work_admission(&self, admission: crate::work_budget::WorkAdmission) -> Self {
         let mut next = self.clone();
         next.work_admission = Some(Arc::new(admission));
         next
@@ -190,9 +190,12 @@ impl RequestContext {
         CURRENT_REQUEST.scope(self.clone(), work).await
     }
 
-    pub(crate) fn with_work(&self, reservation: crate::resource::WorkReservation) -> Self {
+    pub(crate) fn with_work_reservation(
+        &self,
+        reservation: crate::work_budget::WorkReservation,
+    ) -> Self {
         let mut next = self.clone();
-        next.work.push(reservation);
+        next.work_reservations.push(reservation);
         next
     }
 
@@ -283,7 +286,7 @@ mod tests {
             _admission: Arc::new(limiter.0.clone().try_acquire_owned().unwrap()),
             cancellation: RequestCancellation::default(),
             deadline: Instant::now() + Duration::from_secs(1),
-            work: Vec::new(),
+            work_reservations: Vec::new(),
             work_admission: None,
         };
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
@@ -457,7 +460,7 @@ mod tests {
     async fn cancellation_keeps_admission_until_blocking_job_stops() {
         let limiter = RequestLimiter::new(1);
         let first_limiter = limiter.clone();
-        let budget = crate::resource::WorkBudget::new(100);
+        let budget = crate::work_budget::WorkBudget::new(100);
         let task_budget = budget.clone();
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -467,7 +470,8 @@ mod tests {
                     Duration::from_secs(30),
                     &RequestOptions::default(),
                     |context| async move {
-                        let context = context.with_work(task_budget.try_reserve(70).unwrap());
+                        let context =
+                            context.with_work_reservation(task_budget.try_reserve(70).unwrap());
                         tokio::task::spawn_blocking(move || {
                             entered_tx.send(()).unwrap();
                             release_rx.recv().unwrap();

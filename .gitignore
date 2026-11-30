@@ -3,7 +3,6 @@
 Cargo.lock.bak
 .DS_Store
 /data/
-/.omx/
 /.claude/
 /docs/superpowers/
 /.codegraph/
@@ -14,3 +13,6 @@ Cargo.lock.bak
 /website/resources/
 /website/.hugo_cache/
 /website/.hugo_build.lock
+.codex/
+.agents/skills/
+.omp/skills/

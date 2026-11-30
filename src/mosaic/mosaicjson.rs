@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::bounds::Bbox;
 use crate::error::{AgError, AgResult};
-use crate::mosaic::quadkey::{lookup, QkLookup};
+use crate::mosaic::quadkey::{lookup, QuadkeyLookup};
 use crate::mosaic::source::{
     AssetDiscovery, AssetRef, DiscoveredAssets, DiscoveryOptions, MosaicSource,
 };
@@ -169,13 +169,13 @@ impl FromStr for MosaicJsonSource {
             .map_err(|e| AgError::Mosaic(format!("parse MosaicJSON: {e}")))?;
         validate_document(&mut doc)?;
         let quadkey_zoom = doc.quadkey_zoom.unwrap_or(doc.minzoom);
-        let b = doc.bounds;
+        let bounds = doc.bounds;
         let mut tile_keys: Vec<_> = doc.tiles.keys().cloned().collect();
         tile_keys.sort_unstable();
         Ok(Self {
             tile_keys: Arc::new(tile_keys),
             quadkey_zoom,
-            bbox: Bbox::new(b[0], b[1], b[2], b[3]),
+            bbox: Bbox::new(bounds[0], bounds[1], bounds[2], bounds[3]),
             doc: Arc::new(doc),
         })
     }
@@ -328,14 +328,14 @@ impl MosaicSource for MosaicJsonSource {
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             crate::request::RequestContext::run_blocking(request.clone(), || {
-                let mut out = AssetDiscovery::new(options.clone());
+                let mut discovery = AssetDiscovery::new(options.clone());
                 let mut add = |urls: &[String]| -> AgResult<()> {
                     for url in urls {
                         if let Some(request) = &request {
                             request.check()?;
                         }
                         let prefix = source.doc.asset_prefix.as_deref().unwrap_or("");
-                        let len = prefix
+                        let asset_bytes = prefix
                             .len()
                             .checked_add(url.len())
                             .filter(|n| *n <= options.max_asset_bytes)
@@ -345,22 +345,22 @@ impl MosaicSource for MosaicJsonSource {
                                 )
                             })?;
                         if prefix.is_empty() {
-                            out.push(url, url, source.bbox)?;
+                            discovery.push(url, url, source.bbox)?;
                         } else {
-                            let _temporary = options.work_budget.try_reserve(len as u64)?;
-                            let href = format!("{prefix}{url}");
-                            out.push(&href, &href, source.bbox)?;
+                            let _temporary = options.work_budget.try_reserve(asset_bytes as u64)?;
+                            let full_url = format!("{prefix}{url}");
+                            discovery.push(&full_url, &full_url, source.bbox)?;
                         }
                     }
                     Ok(())
                 };
                 match lookup(coord.z, coord.x, coord.y, source.quadkey_zoom) {
-                    QkLookup::Exact(key) => {
+                    QuadkeyLookup::Exact(key) => {
                         if let Some(urls) = source.doc.tiles.get(&key) {
                             add(urls)?;
                         }
                     }
-                    QkLookup::Prefix(prefix) => {
+                    QuadkeyLookup::Prefix(prefix) => {
                         for key in &source.tile_keys[prefix_key_range(&source.tile_keys, &prefix)] {
                             if let Some(request) = &request {
                                 request.check()?;
@@ -371,7 +371,7 @@ impl MosaicSource for MosaicJsonSource {
                         }
                     }
                 }
-                Ok(out.finish())
+                Ok(discovery.finish())
             })
         })
         .await
@@ -521,7 +521,7 @@ mod tests {
     async fn bounded_discovery_counts_unique_urls_and_keeps_leases() {
         let doc = r#"{"mosaicjson":"0.0.3","minzoom":0,"maxzoom":1,"quadkey_zoom":0,"tiles":{"": ["a", "a", "b"]}}"#;
         let source: MosaicJsonSource = doc.parse().unwrap();
-        let budget = crate::resource::WorkBudget::new(4096);
+        let budget = crate::work_budget::WorkBudget::new(4096);
         let options = DiscoveryOptions {
             max_assets: 2,
             work_budget: budget.clone(),

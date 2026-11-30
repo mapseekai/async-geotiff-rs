@@ -1,5 +1,4 @@
 mod block_cache;
-mod cache;
 pub(crate) mod cog;
 mod decode;
 mod point;
@@ -10,9 +9,9 @@ pub mod window;
 
 pub use async_tiff::reader::ObjectReader;
 #[doc(inline)]
-pub use block_cache::{BlockCache, BlockCacheStats, BlockKey, BlockKind, DecodedBlock};
-#[doc(inline)]
-pub use cache::CacheConfig;
+pub use block_cache::{
+    BlockCache, BlockCacheConfig, BlockCacheStats, BlockKey, BlockKind, DecodedBlock,
+};
 #[doc(inline)]
 pub use cog::{CogReader, CogReaderBuilder, ReaderConfig};
 pub use object_store;

@@ -1,6 +1,5 @@
 //! `CogReader` — async-tiff reader orchestration with GeoTransform/CRS derivation.
 
-#[path = "cog_blocks.rs"]
 mod blocks;
 
 use blocks::{block_work_bytes, transport_error};
@@ -20,8 +19,7 @@ use crate::blocking::{default_blocking_permits, CpuLimiter};
 use crate::bounds::{Bbox, GeoTransform};
 use crate::crs::Crs;
 use crate::error::{AgError, AgResult};
-use crate::io::block_cache::{BlockCache, BlockKind};
-use crate::io::cache::CacheConfig;
+use crate::io::block_cache::{BlockCache, BlockCacheConfig, BlockKind};
 use crate::io::scale_offset::ScaleOffset;
 use crate::io::window::{tile_range_for_window, validate_window_shape, IfdInfo};
 #[cfg(feature = "perf-tracing")]
@@ -93,7 +91,7 @@ pub struct ReaderConfig {
     /// Maximum directory entries per IFD before upstream allocations;
     /// defaults to 4096. A zero limit rejects nonempty directories.
     pub max_ifd_entries: u64,
-    pub(crate) snapshot_size: Option<u64>,
+    pub(crate) snapshot_bytes: Option<u64>,
 
     /// Strong validator required for managed sources by default. Opaque
     /// ObjectReader handles require explicit AssumeImmutable.
@@ -103,7 +101,7 @@ pub struct ReaderConfig {
 
     /// Shared active-work byte allowance; completed caller-owned images and
     /// resident caches have separate ownership/budgets.
-    pub work_budget: crate::resource::WorkBudget,
+    pub work_budget: crate::work_budget::WorkBudget,
     pub(crate) redact_transport_errors: bool,
     /// Maximum pixels in a single source window (default: 16 million).
     pub max_window_pixels: u64,
@@ -147,10 +145,10 @@ pub struct ReaderConfig {
 impl Default for ReaderConfig {
     fn default() -> Self {
         Self {
-            work_budget: crate::resource::WorkBudget::global(),
+            work_budget: crate::work_budget::WorkBudget::global(),
             max_ifds: 256,
             max_ifd_entries: 4096,
-            snapshot_size: None,
+            snapshot_bytes: None,
             snapshot_policy: crate::io::SnapshotPolicy::RequireValidator,
             max_metadata_bytes: 8 * 1024 * 1024,
             redact_transport_errors: false,
@@ -162,7 +160,7 @@ impl Default for ReaderConfig {
             read_limiter: None,
             max_decode_tasks: default_blocking_permits(),
             source_id: format!("cog-{}", NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed)),
-            block_cache: Arc::new(BlockCache::new(CacheConfig::default())),
+            block_cache: Arc::new(BlockCache::new(BlockCacheConfig::default())),
             cpu_limiter: None,
             prefetch_ring: 0,
         }
@@ -184,23 +182,23 @@ impl ReaderConfig {
 /// blocks may outlive it in a shared cache.
 /// Its `Debug` representation omits the source identity, location, and transport.
 pub struct CogReader {
-    metadata_reservations: Arc<Vec<crate::resource::WorkReservation>>,
+    metadata_reservations: Arc<Vec<crate::work_budget::WorkReservation>>,
     prefetch_tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
-    work_budget: crate::resource::WorkBudget,
+    work_budget: crate::work_budget::WorkBudget,
     redact_transport_errors: bool,
     max_window_pixels: u64,
     max_window_bytes: u64,
     max_window_blocks: usize,
-    reads: Arc<tokio::sync::Semaphore>,
+    read_limiter: Arc<tokio::sync::Semaphore>,
     pub(crate) tiff: Arc<TIFF>,
     pub(crate) reader: ObjectReader,
     pub(crate) src_crs: Crs,
     pub(crate) transform: GeoTransform,
-    data_ifds: Vec<usize>,
+    data_ifd_indices: Vec<usize>,
     /// Ground-sample distance for each data level, computed once when the
     /// immutable IFD pyramid is opened.
     level_gsds: Vec<f64>,
-    mask_ifds: Vec<Option<usize>>,
+    mask_ifd_indices: Vec<Option<usize>>,
     /// Per data-level, the band index (0-based) whose `ExtraSamples` is
     /// Associated/UnassociatedAlpha. Mirrors rio-tiler's
     /// "alpha band > nodata > none" mask priority.
@@ -264,7 +262,7 @@ impl CogReaderBuilder {
     /// Share one capacity for cached decoded blocks across readers.
     ///
     /// Give each reader a distinct `source_id` when you pass the same cache.
-    /// Active work uses a separate [`crate::resource::WorkBudget`].
+    /// Active work uses a separate [`crate::work_budget::WorkBudget`].
     pub fn block_cache(mut self, block_cache: Arc<BlockCache>) -> Self {
         self.config.block_cache = block_cache;
         self
@@ -272,7 +270,7 @@ impl CogReaderBuilder {
 
     /// Size a fresh private decoded-block cache — shorthand for
     /// [`Self::block_cache`] with a new [`BlockCache`] built from `cache`.
-    pub fn cache_config(mut self, cache: CacheConfig) -> Self {
+    pub fn cache_config(mut self, cache: BlockCacheConfig) -> Self {
         self.config.block_cache = Arc::new(BlockCache::new(cache));
         self
     }
@@ -286,8 +284,8 @@ impl CogReaderBuilder {
     /// Cap on concurrent CPU-heavy decode/stitch jobs — see
     /// [`ReaderConfig::max_decode_tasks`]. Ignored when a shared
     /// [`Self::cpu_limiter`] is injected.
-    pub fn max_decode_tasks(mut self, n: usize) -> Self {
-        self.config.max_decode_tasks = n;
+    pub fn max_decode_tasks(mut self, max_tasks: usize) -> Self {
+        self.config.max_decode_tasks = max_tasks;
         self
     }
 
@@ -367,7 +365,7 @@ impl CogReaderBuilder {
         if self.config.snapshot_policy != crate::io::SnapshotPolicy::AssumeImmutable {
             return Err(AgError::Tiff("opaque ObjectReader cannot verify versions; use open_object_store or explicitly choose AssumeImmutable".into()));
         }
-        CogReader::open_impl(reader, self.config).await
+        CogReader::open_from_reader(reader, self.config).await
     }
 }
 
@@ -410,7 +408,7 @@ impl CogReader {
     pub async fn open_http_with_cache(
         url: &str,
         options: ClientOptions,
-        cache: CacheConfig,
+        cache: BlockCacheConfig,
     ) -> AgResult<Self> {
         Self::builder()
             .client_options(options)
@@ -459,7 +457,7 @@ impl CogReader {
     )]
     pub async fn open_with_reader_and_cache(
         reader: ObjectReader,
-        cache: CacheConfig,
+        cache: BlockCacheConfig,
     ) -> AgResult<Self> {
         Self::builder().cache_config(cache).open(reader).await
     }
@@ -493,24 +491,25 @@ impl CogReader {
         .await
         .map_err(crate::io::snapshot::into_ag_error)?;
         config.source_id = snapshot.cache_identity(&config.source_id);
-        config.snapshot_size = Some(snapshot.size());
-        let result = Self::open_impl(ObjectReader::new(snapshot.clone(), path), config).await;
+        config.snapshot_bytes = Some(snapshot.byte_size());
+        let result =
+            Self::open_from_reader(ObjectReader::new(snapshot.clone(), path), config).await;
         snapshot.finish_metadata();
         result
     }
 
     /// Shared open path: every builder terminal method and deprecated
     /// constructor funnels through here.
-    async fn open_impl(reader: ObjectReader, config: ReaderConfig) -> AgResult<Self> {
+    async fn open_from_reader(reader: ObjectReader, config: ReaderConfig) -> AgResult<Self> {
         let md_cache = ReadaheadMetadataCache::new(reader.clone());
-        let mut md = TiffMetadataReader::try_open(&md_cache)
+        let mut metadata_reader = TiffMetadataReader::try_open(&md_cache)
             .await
             .map_err(|e| transport_error(&e, config.redact_transport_errors))?;
         let mut ifds = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut remaining_metadata = config.max_metadata_bytes;
         let mut metadata_reservations = Vec::new();
-        while let Some(offset) = md.next_ifd_offset() {
+        while let Some(offset) = metadata_reader.next_ifd_offset() {
             if ifds.len() >= config.max_ifds || !seen.insert(offset) {
                 return Err(AgError::Tiff(
                     "cyclic or excessive TIFF directory chain".into(),
@@ -519,8 +518,8 @@ impl CogReader {
             let allocation = crate::io::snapshot::preflight_ifd(
                 &md_cache,
                 offset,
-                md.bigtiff(),
-                md.endianness(),
+                metadata_reader.bigtiff(),
+                metadata_reader.endianness(),
                 &config,
                 remaining_metadata,
             )
@@ -528,7 +527,7 @@ impl CogReader {
             remaining_metadata -= allocation;
             metadata_reservations.push(config.work_budget.try_reserve(allocation)?);
             use futures_util::FutureExt;
-            let ifd = std::panic::AssertUnwindSafe(md.read_next_ifd(&md_cache))
+            let ifd = std::panic::AssertUnwindSafe(metadata_reader.read_next_ifd(&md_cache))
                 .catch_unwind()
                 .await
                 .map_err(|_| AgError::Tiff("malformed TIFF directory".into()))?
@@ -536,16 +535,16 @@ impl CogReader {
                 .ok_or_else(|| AgError::Tiff("missing TIFF directory".into()))?;
             ifds.push(ifd);
         }
-        let tiff = TIFF::new(ifds, md.endianness());
+        let tiff = TIFF::new(ifds, metadata_reader.endianness());
         for ifd in tiff.ifds() {
             let tw = u64::from(ifd.tile_width().unwrap_or(ifd.image_width()));
             let th = u64::from(ifd.tile_height().unwrap_or(ifd.image_height()));
             let bytes_per_pixel: u64 = u64::from(ifd.samples_per_pixel())
                 * u64::from(ifd.bits_per_sample().iter().copied().max().unwrap_or(8)).div_ceil(8);
-            let decoded = tw
+            let declared_block_bytes = tw
                 .checked_mul(th)
                 .and_then(|n| n.checked_mul(bytes_per_pixel));
-            if decoded.is_none_or(|n| n > config.max_decoded_block_bytes) {
+            if declared_block_bytes.is_none_or(|n| n > config.max_decoded_block_bytes) {
                 return Err(AgError::Tiff(
                     "declared decoded block exceeds byte limit".into(),
                 ));
@@ -553,16 +552,18 @@ impl CogReader {
         }
 
         let (transform, src_crs) = derive_geo(&tiff)?;
-        let (data_ifds, mask_ifds) = classify_ifds(&tiff)?;
-        let alpha_bands: Vec<Option<usize>> = data_ifds
+        let (data_ifd_indices, mask_ifd_indices) = classify_ifds(&tiff)?;
+        let alpha_bands: Vec<Option<usize>> = data_ifd_indices
             .iter()
             .map(|&idx| tiff.ifds().get(idx).and_then(alpha_band_index))
             .collect();
         let band_scale_offset = {
-            let ifd = data_ifds.first().and_then(|&idx| tiff.ifds().get(idx));
+            let ifd = data_ifd_indices
+                .first()
+                .and_then(|&idx| tiff.ifds().get(idx));
             let bands = ifd.map(|i| i.samples_per_pixel() as usize).unwrap_or(0);
-            let md = ifd.and_then(|i| i.gdal_metadata());
-            crate::io::scale_offset::parse_scale_offset(md, bands)
+            let gdal_metadata = ifd.and_then(|i| i.gdal_metadata());
+            crate::io::scale_offset::parse_scale_offset(gdal_metadata, bands)
         };
         let mut cog = Self {
             metadata_reservations: Arc::new(metadata_reservations),
@@ -572,7 +573,7 @@ impl CogReader {
             max_window_pixels: config.max_window_pixels,
             max_window_bytes: config.max_window_bytes,
             max_window_blocks: config.max_window_blocks,
-            reads: config.read_limiter.clone().unwrap_or_else(|| {
+            read_limiter: config.read_limiter.clone().unwrap_or_else(|| {
                 Arc::new(tokio::sync::Semaphore::new(
                     config
                         .max_concurrent_reads
@@ -583,9 +584,9 @@ impl CogReader {
             reader,
             src_crs,
             transform,
-            data_ifds,
+            data_ifd_indices,
             level_gsds: Vec::new(),
-            mask_ifds,
+            mask_ifd_indices,
             alpha_bands,
             band_scale_offset,
             source_id: Arc::from(config.source_id.as_str()),
@@ -623,7 +624,7 @@ impl CogReader {
     pub async fn open_object_store_with_cache(
         store: Arc<dyn ObjectStore>,
         key: &str,
-        cache: CacheConfig,
+        cache: BlockCacheConfig,
     ) -> AgResult<Self> {
         Self::builder()
             .cache_config(cache)
@@ -657,7 +658,7 @@ impl CogReader {
 
     /// Clone the shared byte allowance used for metadata and active read buffers.
     /// The clone joins the same allowance; it does not create a new budget.
-    pub fn work_budget(&self) -> crate::resource::WorkBudget {
+    pub fn work_budget(&self) -> crate::work_budget::WorkBudget {
         self.work_budget.clone()
     }
 
@@ -666,7 +667,7 @@ impl CogReader {
         &self.src_crs
     }
 
-    pub(crate) fn statistics_identity(&self) -> u64 {
+    pub(crate) fn statistics_id(&self) -> u64 {
         self.statistics_id
     }
 
@@ -696,12 +697,12 @@ impl CogReader {
 
     /// Number of reduced-resolution data levels, excluding full resolution and masks.
     pub fn overview_count(&self) -> usize {
-        self.data_ifds.len().saturating_sub(1)
+        self.data_ifd_indices.len().saturating_sub(1)
     }
 
     /// Number of data levels, including full resolution at index zero and excluding masks.
     pub fn level_count(&self) -> usize {
-        self.data_ifds.len()
+        self.data_ifd_indices.len()
     }
 
     /// Return `(width, height)` in pixels for data `level` (zero is full resolution).
@@ -716,7 +717,7 @@ impl CogReader {
     /// Internal tile dimensions of the chosen overview, or the full image
     /// dims if the IFD is strip-based. Used by the `is_aligned` padding
     /// optimisation (rio-tiler `_requested_tile_aligned_with_internal_tile`).
-    pub fn internal_tile_dims(&self, level: usize) -> AgResult<(u32, u32)> {
+    pub fn internal_tile_dimensions(&self, level: usize) -> AgResult<(u32, u32)> {
         let ifd = self.data_ifd(level)?;
         Ok((
             ifd.tile_width().unwrap_or_else(|| ifd.image_width()),
@@ -821,7 +822,7 @@ impl CogReader {
         let started = Instant::now();
         validate_window_shape(width, height)?;
         let _read_permit = self
-            .reads
+            .read_limiter
             .acquire()
             .await
             .map_err(|_| AgError::Tiff("read limiter closed".into()))?;
@@ -903,14 +904,14 @@ impl CogReader {
         let (data_blocks, mask_blocks) =
             if let Some((mask_ifd, mask_coords)) = mask_ifd.zip(mask_coords) {
                 let mask_info = IfdInfo::from(mask_ifd).validate()?;
-                let data_blocks = self.blocks_for(level, BlockKind::Data, ifd, &coords, &work);
+                let data_blocks = self.load_blocks(level, BlockKind::Data, ifd, &coords, &work);
                 let mask_blocks =
-                    self.blocks_for(level, BlockKind::Mask, mask_ifd, &mask_coords, &work);
+                    self.load_blocks(level, BlockKind::Mask, mask_ifd, &mask_coords, &work);
                 let (data_blocks, mask_blocks) = tokio::try_join!(data_blocks, mask_blocks)?;
                 (data_blocks, Some((mask_blocks, mask_info, mask_coords)))
             } else {
                 (
-                    self.blocks_for(level, BlockKind::Data, ifd, &coords, &work)
+                    self.load_blocks(level, BlockKind::Data, ifd, &coords, &work)
                         .await?,
                     None,
                 )
@@ -924,7 +925,7 @@ impl CogReader {
         #[cfg(feature = "perf-tracing")]
         let data_stitch_started = Instant::now();
         #[cfg(feature = "perf-tracing")]
-        let mut data_stitch_cpu_wait_ms = Duration::ZERO;
+        let mut data_cpu_wait_ms = Duration::ZERO;
         // Fused stitch: ONE pass builds both the data and the mask windows.
         // Previously this was two sequential spawn_blocking jobs, each paying
         // its own dispatch latency and CPU-permit wait. Additionally, tile-size
@@ -937,7 +938,7 @@ impl CogReader {
             .and_then(|b| b.array().data_type())
             .map(|dt| dt.size() as u64)
             .unwrap_or(8);
-        let est_out_bytes = (data_info.bands as u64)
+        let estimated_output_bytes = (data_info.bands as u64)
             .saturating_mul(width)
             .saturating_mul(height)
             .saturating_mul(elem_bytes)
@@ -949,25 +950,24 @@ impl CogReader {
         // Alpha promotion builds another planar buffer and a mask. Include
         // that pass in the inline ceiling rather than splitting it afterwards
         // on the async worker, outside the CPU permit.
-        let est_out_bytes = if mask_blocks.is_none() && alpha_idx.is_some() {
-            est_out_bytes.saturating_mul(2)
+        let estimated_output_bytes = if mask_blocks.is_none() && alpha_idx.is_some() {
+            estimated_output_bytes.saturating_mul(2)
         } else {
-            est_out_bytes
+            estimated_output_bytes
         };
         let stitch_all = {
             let work = work.clone();
             let request = crate::request::RequestContext::current();
-            let coords2 = coords.clone();
+            let coords = coords.clone();
             let info = data_info;
-            let (w, h) = (width, height);
-            let (co, ro) = (col_off, row_off);
             move || -> AgResult<(PixelData, Option<Array2<bool>>)> {
                 let _work = work;
                 crate::request::RequestContext::run_blocking(request, || {
                     let refs: Vec<&async_tiff::Array> =
                         data_blocks.iter().map(|b| b.array()).collect();
-                    let stitched =
-                        crate::io::window::stitch_with_info(&refs, &coords2, &info, co, ro, w, h)?;
+                    let stitched = crate::io::window::stitch_with_info(
+                        &refs, &coords, &info, col_off, row_off, width, height,
+                    )?;
                     let mask = match &mask_blocks {
                         Some((mask_blocks, mask_info, mask_coords)) => {
                             let refs: Vec<&async_tiff::Array> =
@@ -976,10 +976,10 @@ impl CogReader {
                                 &refs,
                                 mask_coords,
                                 mask_info,
-                                co,
-                                ro,
-                                w,
-                                h,
+                                col_off,
+                                row_off,
+                                width,
+                                height,
                             )?)
                         }
                         None => None,
@@ -994,7 +994,7 @@ impl CogReader {
                 })
             }
         };
-        let (stitched, mask) = if est_out_bytes <= INLINE_STITCH_MAX_BYTES {
+        let (stitched, mask) = if estimated_output_bytes <= INLINE_STITCH_MAX_BYTES {
             // Small window (typical 256/512 px tile): the copy is cheaper than
             // a spawn_blocking round-trip + permit wait — run it inline.
             stitch_all()?
@@ -1003,7 +1003,7 @@ impl CogReader {
             let wait_started = Instant::now();
             let permit = self.cpu.acquire().await?;
             crate::perf_trace! {
-                data_stitch_cpu_wait_ms = wait_started.elapsed();
+                data_cpu_wait_ms = wait_started.elapsed();
             }
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
@@ -1015,11 +1015,11 @@ impl CogReader {
         #[cfg(feature = "perf-tracing")]
         let data_stitch_ms = data_stitch_started.elapsed();
         #[cfg(feature = "perf-tracing")]
-        let data_stitch_job_ms = data_stitch_ms.saturating_sub(data_stitch_cpu_wait_ms);
+        let data_stitch_job_ms = data_stitch_ms.saturating_sub(data_cpu_wait_ms);
         #[cfg(feature = "perf-tracing")]
         let mask_stitch_ms = Duration::ZERO;
         #[cfg(feature = "perf-tracing")]
-        let mask_stitch_cpu_wait_ms = Duration::ZERO;
+        let mask_cpu_wait_ms = Duration::ZERO;
         #[cfg(feature = "perf-tracing")]
         let mask_stitch_job_ms = Duration::ZERO;
 
@@ -1035,10 +1035,10 @@ impl CogReader {
                 plan_ms = duration_ms(plan_done),
                 blocks_ms = duration_ms(blocks_done - plan_done),
                 data_stitch_ms = duration_ms(data_stitch_ms),
-                data_stitch_cpu_wait_ms = duration_ms(data_stitch_cpu_wait_ms),
+                data_cpu_wait_ms = duration_ms(data_cpu_wait_ms),
                 data_stitch_job_ms = duration_ms(data_stitch_job_ms),
                 mask_stitch_ms = duration_ms(mask_stitch_ms),
-                mask_stitch_cpu_wait_ms = duration_ms(mask_stitch_cpu_wait_ms),
+                mask_cpu_wait_ms = duration_ms(mask_cpu_wait_ms),
                 mask_stitch_job_ms = duration_ms(mask_stitch_job_ms),
                 assemble_ms = duration_ms(assemble_ms),
                 total_ms = duration_ms(started.elapsed()),
@@ -1065,7 +1065,7 @@ impl CogReader {
     ) -> AgResult<ImageData> {
         let level_transform = self.level_transform(level)?;
         let window_transform = level_transform.translated(col_off as f64, row_off as f64);
-        let bbox_world = transform_bbox(level_transform, col_off, row_off, width, height)?;
+        let bbox_world = pixel_window_bbox(level_transform, col_off, row_off, width, height)?;
         let nodata = self
             .data_ifd(level)?
             .gdal_nodata()
@@ -1105,7 +1105,7 @@ impl CogReader {
     }
 
     fn data_ifd_index(&self, level: usize) -> AgResult<usize> {
-        self.data_ifds
+        self.data_ifd_indices
             .get(level)
             .copied()
             .ok_or(AgError::MissingGeo("overview level"))
@@ -1113,7 +1113,7 @@ impl CogReader {
 
     fn mask_ifd(&self, level: usize) -> AgResult<Option<&ImageFileDirectory>> {
         let Some(mask_idx) = self
-            .mask_ifds
+            .mask_ifd_indices
             .get(level)
             .ok_or(AgError::MissingGeo("overview level"))?
         else {
@@ -1135,11 +1135,17 @@ fn checked_window_end(offset: i64, len: u64, axis: &'static str) -> AgResult<i64
         .ok_or_else(|| AgError::Tiff(format!("{axis} window end overflows i64")))
 }
 
-fn transform_bbox(transform: GeoTransform, col: i64, row: i64, w: u64, h: u64) -> AgResult<Bbox> {
+fn pixel_window_bbox(
+    transform: GeoTransform,
+    col: i64,
+    row: i64,
+    width: u64,
+    height: u64,
+) -> AgResult<Bbox> {
     let c0 = col as f64;
     let r0 = row as f64;
-    let c1 = checked_window_end(col, w, "column")? as f64;
-    let r1 = checked_window_end(row, h, "row")? as f64;
+    let c1 = checked_window_end(col, width, "column")? as f64;
+    let r1 = checked_window_end(row, height, "row")? as f64;
     let corners = [
         transform.forward(c0, r0),
         transform.forward(c1, r0),
@@ -1284,15 +1290,15 @@ fn classify_ifds(tiff: &TIFF) -> AgResult<(Vec<usize>, Vec<Option<usize>>)> {
 
     overviews.sort_by_key(|((w, h), _)| std::cmp::Reverse(u64::from(*w) * u64::from(*h)));
 
-    let mut data_ifds = vec![0usize];
-    let mut mask_ifds = vec![mask_by_dims
+    let mut data_ifd_indices = vec![0usize];
+    let mut mask_ifd_indices = vec![mask_by_dims
         .get(&(first.image_width(), first.image_height()))
         .copied()];
     for (dims, idx) in overviews {
-        data_ifds.push(idx);
-        mask_ifds.push(mask_by_dims.get(&dims).copied());
+        data_ifd_indices.push(idx);
+        mask_ifd_indices.push(mask_by_dims.get(&dims).copied());
     }
-    Ok((data_ifds, mask_ifds))
+    Ok((data_ifd_indices, mask_ifd_indices))
 }
 
 /// Pure overview-selection logic, independent of coordinate units.
@@ -1363,7 +1369,7 @@ mod tests {
                 .open_object_store(store, "tests/fixtures/rgb_nodata.tif")
                 .await
                 .unwrap();
-            assert_eq!(reader.reads.available_permits(), expected);
+            assert_eq!(reader.read_limiter.available_permits(), expected);
             assert!(reader.read_window(0, 0, 0, 1, 1).await.is_ok());
         }
     }
@@ -1454,7 +1460,7 @@ mod tests {
             .await
             .unwrap();
         let cpu = CpuLimiter::new(1);
-        let budget = crate::resource::WorkBudget::new(128 * 1024 * 1024);
+        let budget = crate::work_budget::WorkBudget::new(128 * 1024 * 1024);
         let config = ReaderConfig {
             cpu_limiter: Some(cpu.clone()),
             work_budget: budget.clone(),
@@ -1489,7 +1495,7 @@ mod tests {
             .await;
         assert!(matches!(result, Err(AgError::DeadlineExceeded)));
         assert_eq!(requests.available_permits(), 1);
-        assert_eq!(reader.reads.available_permits(), 8);
+        assert_eq!(reader.read_limiter.available_permits(), 8);
         assert_eq!(budget.used_bytes(), persistent);
         drop(permit);
         let again = reader.read_window(0, 0, 0, 512, 512).await.unwrap();
@@ -1603,7 +1609,7 @@ mod tests {
         #[tokio::test]
         async fn prefetch_ring_warms_neighbor_blocks() {
             use crate::io::block_cache::BlockCache;
-            use crate::io::cache::CacheConfig;
+            use crate::io::block_cache::BlockCacheConfig;
             use crate::io::window::IfdInfo;
             use async_tiff::reader::ObjectReader;
             use object_store::local::LocalFileSystem;
@@ -1612,7 +1618,7 @@ mod tests {
             let tif = std::env::current_dir()
                 .unwrap()
                 .join("tests/fixtures/rgb_nodata.tif");
-            let cache = std::sync::Arc::new(BlockCache::new(CacheConfig::default()));
+            let cache = std::sync::Arc::new(BlockCache::new(BlockCacheConfig::default()));
             let os_path = OsPath::from_filesystem_path(&tif).unwrap();
             let reader = ObjectReader::new(std::sync::Arc::new(LocalFileSystem::new()), os_path);
             let cog = CogReader::builder()
@@ -1654,16 +1660,16 @@ mod tests {
         #[tokio::test]
         async fn read_window_reuses_blocks_on_identical_window() {
             use crate::io::block_cache::BlockCache;
-            use crate::io::cache::CacheConfig;
+            use crate::io::block_cache::BlockCacheConfig;
             let tif = std::env::current_dir()
                 .unwrap()
                 .join("tests/fixtures/rgb_nodata.tif");
-            let cache = std::sync::Arc::new(BlockCache::new(CacheConfig::default()));
+            let cache = std::sync::Arc::new(BlockCache::new(BlockCacheConfig::default()));
             let r = open_local_for_test(&tif, "src-A", cache.clone()).await;
             let a = r.read_window(0, 0, 0, 64, 64).await.unwrap();
-            let n1 = cache.sync_count().await;
+            let n1 = cache.flush_and_count().await;
             let b = r.read_window(0, 0, 0, 64, 64).await.unwrap();
-            let n2 = cache.sync_count().await;
+            let n2 = cache.flush_and_count().await;
             assert_eq!(
                 a.pixels.to_f64(),
                 b.pixels.to_f64(),
@@ -1676,11 +1682,11 @@ mod tests {
         #[tokio::test]
         async fn read_window_rejects_out_of_bounds() {
             use crate::io::block_cache::BlockCache;
-            use crate::io::cache::CacheConfig;
+            use crate::io::block_cache::BlockCacheConfig;
             let tif = std::env::current_dir()
                 .unwrap()
                 .join("tests/fixtures/rgb_nodata.tif");
-            let cache = std::sync::Arc::new(BlockCache::new(CacheConfig::default()));
+            let cache = std::sync::Arc::new(BlockCache::new(BlockCacheConfig::default()));
             let r = open_local_for_test(&tif, "src-A", cache.clone()).await;
             let (w, h) = r.level_dimensions(0).unwrap();
             // A window far larger than the level must be rejected before it can
@@ -1701,17 +1707,17 @@ mod tests {
         #[tokio::test]
         async fn distinct_sources_add_separate_blocks() {
             use crate::io::block_cache::BlockCache;
-            use crate::io::cache::CacheConfig;
+            use crate::io::block_cache::BlockCacheConfig;
             let tif = std::env::current_dir()
                 .unwrap()
                 .join("tests/fixtures/rgb_nodata.tif");
-            let cache = std::sync::Arc::new(BlockCache::new(CacheConfig::default()));
+            let cache = std::sync::Arc::new(BlockCache::new(BlockCacheConfig::default()));
             let a = open_local_for_test(&tif, "src-A", cache.clone()).await;
             let b = open_local_for_test(&tif, "src-B", cache.clone()).await;
             let _ = a.read_window(0, 0, 0, 32, 32).await.unwrap();
-            let na = cache.sync_count().await;
+            let na = cache.flush_and_count().await;
             let _ = b.read_window(0, 0, 0, 32, 32).await.unwrap();
-            let nb = cache.sync_count().await;
+            let nb = cache.flush_and_count().await;
             assert!(
                 nb > na,
                 "different source ids must add separate block entries"
@@ -1721,11 +1727,11 @@ mod tests {
         #[tokio::test]
         async fn concurrent_identical_cold_reads_single_flight_the_fetch() {
             use crate::io::block_cache::BlockCache;
-            use crate::io::cache::CacheConfig;
+            use crate::io::block_cache::BlockCacheConfig;
             let tif = std::env::current_dir()
                 .unwrap()
                 .join("tests/fixtures/rgb_nodata.tif");
-            let cache = std::sync::Arc::new(BlockCache::new(CacheConfig::default()));
+            let cache = std::sync::Arc::new(BlockCache::new(BlockCacheConfig::default()));
             let r = std::sync::Arc::new(open_local_for_test(&tif, "src-sf", cache.clone()).await);
 
             // Two requests race the SAME cold window. `claim` is synchronous, so the
@@ -1745,7 +1751,7 @@ mod tests {
                 "both racing readers must observe identical pixels"
             );
 
-            let blocks = cache.sync_count().await;
+            let blocks = cache.flush_and_count().await;
             let fetched = cache.stats().fetched;
             assert!(blocks > 0, "cold reads must populate the cache");
             // Single-flight: each cold block is fetched exactly once across the two
@@ -1760,12 +1766,12 @@ mod tests {
         #[tokio::test]
         async fn level_gsds_are_cached_from_the_existing_formula() {
             use crate::io::block_cache::BlockCache;
-            use crate::io::cache::CacheConfig;
+            use crate::io::block_cache::BlockCacheConfig;
 
             let tif = std::env::current_dir()
                 .unwrap()
                 .join("tests/fixtures/rgb_nodata.tif");
-            let cache = std::sync::Arc::new(BlockCache::new(CacheConfig::default()));
+            let cache = std::sync::Arc::new(BlockCache::new(BlockCacheConfig::default()));
             let reader = open_local_for_test(&tif, "level-gsd-cache", cache).await;
 
             assert!(reader.level_count() > 1, "fixture must contain overviews");
@@ -1931,7 +1937,7 @@ mod tests {
         }
 
         #[test]
-        fn audit_pixel_is_point_normalizes_both_georeferencing_forms() {
+        fn pixel_is_point_normalizes_both_georeferencing_forms() {
             for matrix in [false, true] {
                 let area = TIFF::new(
                     vec![ifd(64, 64, false, 1, false, matrix)],
@@ -1948,7 +1954,7 @@ mod tests {
         }
 
         #[test]
-        fn audit_unrelated_pages_are_not_overviews() {
+        fn unrelated_pages_are_not_overviews() {
             let tiff = TIFF::new(
                 vec![
                     ifd(64, 64, false, 1, false, false),
@@ -1969,7 +1975,7 @@ mod tests {
     mod audit_http_tests {
         use super::*;
         #[tokio::test]
-        async fn audit_signed_url_reaches_range_server_unchanged() {
+        async fn signed_url_reaches_range_server_unchanged() {
             use axum::{
                 http::{HeaderMap, StatusCode},
                 routing::get,
@@ -2028,7 +2034,7 @@ mod tests {
                 .await
         }
         #[tokio::test]
-        async fn audit_compressed_ranges_are_bounded_before_fetch() {
+        async fn compressed_ranges_are_bounded_before_fetch() {
             let mut bytes = include_bytes!("../../tests/fixtures/rgb_nodata.tif").to_vec();
             let ifd = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
             let entries = u16::from_le_bytes(bytes[ifd..ifd + 2].try_into().unwrap()) as usize;
@@ -2079,7 +2085,7 @@ mod tests {
             assert!(result.is_err());
         }
         #[tokio::test]
-        async fn audit_window_limits_reject_before_fetch() {
+        async fn window_limits_reject_before_fetch() {
             for kind in 0..3 {
                 let mut cfg = ReaderConfig::default();
                 match kind {
@@ -2094,7 +2100,7 @@ mod tests {
             }
         }
         #[tokio::test]
-        async fn audit_declared_decoded_block_limit_rejects_on_open() {
+        async fn declared_decoded_block_limit_rejects_on_open() {
             let cfg = ReaderConfig {
                 max_decoded_block_bytes: 100,
                 ..ReaderConfig::default()
@@ -2102,7 +2108,7 @@ mod tests {
             assert!(configured(cfg).await.is_err());
         }
         #[tokio::test]
-        async fn audit_prefetch_does_not_queue_behind_foreground() {
+        async fn prefetch_does_not_queue_behind_foreground() {
             let cfg = ReaderConfig {
                 max_concurrent_reads: 1,
                 prefetch_ring: 1,
@@ -2139,7 +2145,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn audit_shared_read_limiter_applies_backpressure() {
+        async fn shared_read_limiter_applies_backpressure() {
             let limiter = Arc::new(tokio::sync::Semaphore::new(0));
             let cfg = ReaderConfig {
                 read_limiter: Some(limiter.clone()),
@@ -2178,7 +2184,7 @@ mod tests {
             }
         }
         #[tokio::test]
-        async fn audit_http_range_errors_and_prefetch_logs_hide_signed_query() {
+        async fn http_range_errors_and_prefetch_logs_hide_signed_query() {
             use axum::{
                 http::{HeaderMap, StatusCode},
                 routing::get,
@@ -2303,7 +2309,7 @@ mod tests {
                 .await
                 .unwrap();
             let config = ReaderConfig {
-                work_budget: crate::resource::WorkBudget::new(0),
+                work_budget: crate::work_budget::WorkBudget::new(0),
                 ..ReaderConfig::default()
             };
             assert!(matches!(
@@ -2336,7 +2342,7 @@ mod tests {
     }
     #[tokio::test]
     async fn working_budget_rejects_read_before_fetch_and_releases_on_return() {
-        let budget = crate::resource::WorkBudget::new(256 * 1024);
+        let budget = crate::work_budget::WorkBudget::new(256 * 1024);
         let cfg = ReaderConfig {
             work_budget: budget.clone(),
             ..ReaderConfig::default()
@@ -2418,7 +2424,7 @@ mod tests {
                 .open_http(&format!("http://{addr}/image"))
                 .await
                 .unwrap();
-            let reads = reader.reads.clone();
+            let reads = reader.read_limiter.clone();
             pixels_started.store(true, Ordering::SeqCst);
             // Start exactly the reader-owned speculative operation; no foreground
             // request owns the reader or its read permit when it is dropped below.

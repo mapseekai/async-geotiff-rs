@@ -68,7 +68,7 @@ pub fn compile(style: &TileStyle) -> AgResult<CompiledTileStyle> {
 pub async fn compile_cached(style: &TileStyle) -> AgResult<Arc<CompiledTileStyle>> {
     static CACHE: OnceLock<moka::future::Cache<String, Arc<CompiledTileStyle>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| moka::future::Cache::new(256));
-    let key = style.raster.key.clone();
+    let key = style.raster.style_json.clone();
     if let Some(hit) = cache.get(&key).await {
         return Ok(hit);
     }

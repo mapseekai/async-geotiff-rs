@@ -149,7 +149,7 @@ struct PageRequest {
     method: reqwest_stac::Method,
     body: Value,
     headers: HashMap<String, String>,
-    _work: Option<crate::resource::WorkReservation>,
+    _work: Option<crate::work_budget::WorkReservation>,
 }
 
 impl PageRequest {
@@ -254,7 +254,9 @@ impl MosaicSource for StacSource {
                 .ok_or_else(|| AgError::ResourceLimit("stac plan estimate overflow".into()))?,
         )?;
         let job_work = plan_work.clone();
-        let coord_request = request.clone().map(|r| r.with_work(plan_work.clone()));
+        let coord_request = request
+            .clone()
+            .map(|r| r.with_work_reservation(plan_work.clone()));
         let collections = self.collections.clone();
         let permit = options.cpu_limiter.acquire().await?;
         let body = tokio::task::spawn_blocking(move || {
@@ -262,22 +264,39 @@ impl MosaicSource for StacSource {
             let _work = job_work;
             RequestContext::run_blocking(coord_request, || {
                 let tms = Tms::cached(coord.tms)?;
-                let tb = tms.tile_bbox(coord.z, coord.x, coord.y)?;
-                let mut corners = [(tb.xmin, tb.ymin), (tb.xmax, tb.ymin), (tb.xmax, tb.ymax), (tb.xmin, tb.ymax)];
-                crate::warp::projection::convert_batch(&tms.crs(), &crate::crs::Crs::epsg(4326), &mut corners)?;
-                let wb = Bbox::from_corners(&corners);
-                Ok((serde_json::json!({"collections": collections, "bbox": [wb.xmin, wb.ymin, wb.xmax, wb.ymax]}), wb))
+                let tile_bbox = tms.tile_bbox(coord.z, coord.x, coord.y)?;
+                let mut corners = [
+                    (tile_bbox.xmin, tile_bbox.ymin),
+                    (tile_bbox.xmax, tile_bbox.ymin),
+                    (tile_bbox.xmax, tile_bbox.ymax),
+                    (tile_bbox.xmin, tile_bbox.ymax),
+                ];
+                crate::warp::projection::convert_batch(
+                    &tms.crs(),
+                    &crate::crs::Crs::epsg(4326),
+                    &mut corners,
+                )?;
+                let wgs84_bbox = Bbox::from_corners(&corners);
+                Ok((
+                    serde_json::json!({
+                        "collections": collections,
+                        "bbox": [wgs84_bbox.xmin, wgs84_bbox.ymin, wgs84_bbox.xmax, wgs84_bbox.ymax]
+                    }),
+                    wgs84_bbox,
+                ))
             })
-        }).await.map_err(|e| AgError::Mosaic(format!("stac plan join: {e}")))??;
-        let (body, wb) = body;
-        let mut search = self.api_url.clone();
-        search
+        })
+        .await
+        .map_err(|e| AgError::Mosaic(format!("stac plan join: {e}")))??;
+        let (body, wgs84_bbox) = body;
+        let mut search_url = self.api_url.clone();
+        search_url
             .path_segments_mut()
             .map_err(|_| AgError::Mosaic("invalid STAC base URL".into()))?
             .pop_if_empty()
             .push("search");
         let mut next = Some(PageRequest {
-            url: search,
+            url: search_url,
             method: reqwest_stac::Method::POST,
             body,
             headers: HashMap::new(),
@@ -286,19 +305,19 @@ impl MosaicSource for StacSource {
         let mut seen_pages = HashSet::new();
         let mut page_keys_work = Vec::new();
         let mut discovery = AssetDiscovery::new(options.clone());
-        let mut total = 0usize;
-        let mut pages = 0usize;
+        let mut total_response_bytes = 0usize;
+        let mut page_count = 0usize;
         while let Some(page_request) = next {
             if let Some(request) = &request {
                 request.check()?;
             }
-            pages += 1;
-            if pages > options.max_pages {
+            page_count += 1;
+            if page_count > options.max_pages {
                 return Err(AgError::ResourceLimit(
                     "stac pagination exceeds page limit".into(),
                 ));
             }
-            let key = format!(
+            let page_key = format!(
                 "{} {} {} {}",
                 page_request.method,
                 page_request.url,
@@ -308,8 +327,12 @@ impl MosaicSource for StacSource {
                 ))
                 .map_err(|e| AgError::Mosaic(format!("stac pagination headers: {e}")))?
             );
-            page_keys_work.push(options.work_budget.try_reserve((key.len() + 128) as u64)?);
-            if !seen_pages.insert(key) {
+            page_keys_work.push(
+                options
+                    .work_budget
+                    .try_reserve((page_key.len() + 128) as u64)?,
+            );
+            if !seen_pages.insert(page_key) {
                 return Err(AgError::Mosaic("stac pagination cycle detected".into()));
             }
             let mut builder = http.request(page_request.method.clone(), page_request.url.clone());
@@ -325,16 +348,21 @@ impl MosaicSource for StacSource {
                 .map_err(|e| AgError::Mosaic(format!("stac search: {}", e.without_url())))?
                 .error_for_status()
                 .map_err(|e| AgError::Mosaic(format!("stac search: {}", e.without_url())))?;
-            let remaining = options.max_total_response_bytes.saturating_sub(total);
-            let cap = options.max_response_bytes.min(remaining);
-            if response.content_length().is_some_and(|n| n > cap as u64) {
+            let remaining_bytes = options
+                .max_total_response_bytes
+                .saturating_sub(total_response_bytes);
+            let page_byte_limit = options.max_response_bytes.min(remaining_bytes);
+            if response
+                .content_length()
+                .is_some_and(|n| n > page_byte_limit as u64)
+            {
                 return Err(AgError::ResourceLimit(
                     "stac response exceeds byte limit".into(),
                 ));
             }
-            let response_work = options.work_budget.try_reserve(cap as u64)?;
+            let response_work = options.work_budget.try_reserve(page_byte_limit as u64)?;
             let response_url = response.url().clone();
-            let mut bytes = Vec::with_capacity(cap);
+            let mut bytes = Vec::with_capacity(page_byte_limit);
             while let Some(chunk) = response
                 .chunk()
                 .await
@@ -343,14 +371,14 @@ impl MosaicSource for StacSource {
                 if let Some(request) = &request {
                     request.check()?;
                 }
-                if chunk.len() > cap.saturating_sub(bytes.len()) {
+                if chunk.len() > page_byte_limit.saturating_sub(bytes.len()) {
                     return Err(AgError::ResourceLimit(
                         "stac response exceeds byte limit".into(),
                     ));
                 }
                 bytes.extend_from_slice(&chunk);
             }
-            total += bytes.len();
+            total_response_bytes += bytes.len();
             // Reserve a conservative bound for serde containers and escaped strings.
             // Unknown item properties/geometry are skipped, never materialized.
             let parse_work = options.work_budget.try_reserve(
@@ -360,13 +388,13 @@ impl MosaicSource for StacSource {
             )?;
             let permit = options.cpu_limiter.acquire().await?;
             let parse_request = request.clone().map(|r| {
-                r.with_work(response_work.clone())
-                    .with_work(parse_work.clone())
+                r.with_work_reservation(response_work.clone())
+                    .with_work_reservation(parse_work.clone())
             });
             let asset_key = self.asset_key.clone();
             let origin = self.api_url.clone();
             let page_options = options.clone();
-            let (out, following) = tokio::task::spawn_blocking(move || {
+            let (next_discovery, next_page) = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let _response_work = response_work;
                 let _parse_work = parse_work;
@@ -381,7 +409,7 @@ impl MosaicSource for StacSource {
                             let bbox = match item.bbox.as_deref() {
                                 Some([w, s, e, n]) => Bbox::new(*w, *s, *e, *n),
                                 Some([w, s, _, e, n, _]) => Bbox::new(*w, *s, *e, *n),
-                                _ => wb,
+                                _ => wgs84_bbox,
                             };
                             discovery.push(&asset.href, &asset.href, bbox)?;
                         }
@@ -433,8 +461,8 @@ impl MosaicSource for StacSource {
             })
             .await
             .map_err(|e| AgError::Mosaic(format!("stac parse join: {e}")))??;
-            discovery = out;
-            next = following;
+            discovery = next_discovery;
+            next = next_page;
         }
         Ok(discovery.finish())
     }
@@ -443,7 +471,7 @@ impl MosaicSource for StacSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::resource::WorkBudget;
+    use crate::work_budget::WorkBudget;
     use axum::{
         extract::{OriginalUri, State},
         http::{HeaderMap, Method},

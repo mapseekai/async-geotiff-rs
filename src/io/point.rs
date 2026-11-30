@@ -6,7 +6,7 @@ use crate::bounds::GeoTransform;
 use crate::crs::Crs;
 use crate::error::{AgError, AgResult};
 use crate::io::cog::CogReader;
-use crate::warp::projection::with_cached;
+use crate::warp::projection::with_cached_projector;
 
 /// Pixel value(s) sampled at a coordinate.
 #[derive(Debug, Clone, PartialEq)]
@@ -18,7 +18,7 @@ pub struct PointValue {
     pub values: Vec<f64>,
     /// `false` when the pixel is masked or any returned band equals the dataset
     /// nodata sentinel; `true` otherwise.
-    pub valid: bool,
+    pub is_valid: bool,
 }
 
 /// Reproject `(x, y)` from `coord_crs` to `src_crs`, map to an integer level-0
@@ -41,7 +41,7 @@ fn coord_to_pixel(
         (x, y)
     } else {
         let mut pts = [(x, y)];
-        match with_cached(coord_crs, src_crs, |projector| projector.convert(&mut pts)) {
+        match with_cached_projector(coord_crs, src_crs, |projector| projector.convert(&mut pts)) {
             Ok(()) => pts[0],
             Err(AgError::ProjectionDomain(_)) => return Ok(None),
             Err(e) => return Err(e),
@@ -96,17 +96,17 @@ impl CogReader {
         let (width, height) = self.level_dimensions(0)?;
 
         // Validate against the reader's post-promotion band order before any read.
-        let total = self.data_ifd(0)?.samples_per_pixel() as usize
+        let total_bands = self.data_ifd(0)?.samples_per_pixel() as usize
             - usize::from(self.promoted_alpha_band(0)?.is_some());
-        let sel: Vec<usize> = if bidx.is_empty() {
-            (0..total).collect()
+        let selected_indices: Vec<usize> = if bidx.is_empty() {
+            (0..total_bands).collect()
         } else {
             let mut out = Vec::with_capacity(bidx.len());
             for &b in bidx {
-                if b == 0 || b as usize > total {
+                if b == 0 || b as usize > total_bands {
                     return Err(AgError::query(
                         "bidx",
-                        format!("band {b} out of range for {total} bands"),
+                        format!("band {b} out of range for {total_bands} bands"),
                     ));
                 }
                 out.push(b as usize - 1);
@@ -139,29 +139,33 @@ impl CogReader {
         // Read the 1x1 window at full resolution.
         let image: Arc<crate::pixel::ImageData> = self.read_window(0, col, row, 1, 1).await?;
         let pixels = image.pixels.to_f64(); // (bands, 1, 1)
-        let bands = pixels.shape()[0];
+        let decoded_band_count = pixels.shape()[0];
 
-        let mut values = Vec::with_capacity(sel.len());
-        for &b in &sel {
+        let mut values = Vec::with_capacity(selected_indices.len());
+        for &b in &selected_indices {
             // The expected output count was checked before reading; malformed
             // decoded data must still return an error rather than index out of bounds.
-            if b >= bands {
+            if b >= decoded_band_count {
                 return Err(AgError::query(
                     "bidx",
-                    format!("band {} out of range for {} decoded bands", b + 1, bands),
+                    format!(
+                        "band {} out of range for {} decoded bands",
+                        b + 1,
+                        decoded_band_count
+                    ),
                 ));
             }
             values.push(pixels[[b, 0, 0]]);
         }
 
         // Validity: mask says invalid, or any selected band hits nodata.
-        let mut valid = true;
+        let mut is_valid = true;
         if let Some(m) = &image.mask {
             if !m[[0, 0]] {
-                valid = false;
+                is_valid = false;
             }
         }
-        if valid {
+        if is_valid {
             if let Some(nd) = image.nodata {
                 let hit = if nd.is_nan() {
                     values.iter().any(|v| v.is_nan())
@@ -169,12 +173,12 @@ impl CogReader {
                     values.iter().any(|v| *v == nd || (v - nd).abs() < 1e-9)
                 };
                 if hit {
-                    valid = false;
+                    is_valid = false;
                 }
             }
         }
 
-        Ok(Some(PointValue { values, valid }))
+        Ok(Some(PointValue { values, is_valid }))
     }
 }
 
@@ -231,37 +235,37 @@ mod tests {
     }
 
     // origin (0,0), 1 unit/pixel, north-up: world (X,Y) → pixel (col=X, row=-Y).
-    fn tr() -> GeoTransform {
+    fn north_up_transform() -> GeoTransform {
         GeoTransform::from_gdal(&[0.0, 1.0, 0.0, 0.0, 0.0, -1.0])
     }
 
     #[test]
     fn maps_interior_coord_to_pixel_same_crs() {
         let crs = Crs::epsg(3857);
-        let p = coord_to_pixel(3.5, -2.5, &crs, &crs, tr(), 10, 10).unwrap();
+        let p = coord_to_pixel(3.5, -2.5, &crs, &crs, north_up_transform(), 10, 10).unwrap();
         assert_eq!(p, Some((3, 2)));
     }
 
     #[test]
     fn out_of_extent_returns_none() {
         let crs = Crs::epsg(3857);
-        let p = coord_to_pixel(50.0, -50.0, &crs, &crs, tr(), 10, 10).unwrap();
+        let p = coord_to_pixel(50.0, -50.0, &crs, &crs, north_up_transform(), 10, 10).unwrap();
         assert_eq!(p, None);
-        let p2 = coord_to_pixel(-5.0, 5.0, &crs, &crs, tr(), 10, 10).unwrap();
+        let p2 = coord_to_pixel(-5.0, 5.0, &crs, &crs, north_up_transform(), 10, 10).unwrap();
         assert_eq!(p2, None);
     }
 
     #[test]
     fn pixel_at_origin_is_zero_zero() {
         let crs = Crs::epsg(3857);
-        let p = coord_to_pixel(0.5, -0.5, &crs, &crs, tr(), 10, 10).unwrap();
+        let p = coord_to_pixel(0.5, -0.5, &crs, &crs, north_up_transform(), 10, 10).unwrap();
         assert_eq!(p, Some((0, 0)));
     }
 
     #[test]
     fn non_finite_projected_coord_is_none() {
         let crs = Crs::epsg(3857);
-        let p = coord_to_pixel(f64::NAN, 0.0, &crs, &crs, tr(), 10, 10).unwrap();
+        let p = coord_to_pixel(f64::NAN, 0.0, &crs, &crs, north_up_transform(), 10, 10).unwrap();
         assert_eq!(p, None);
     }
 
@@ -381,7 +385,7 @@ mod tests {
                 if let Some(pv) = r.point(lon, lat, &Crs::epsg(4326), &[]).await.unwrap() {
                     saw_any = true;
                     assert_eq!(pv.values.len(), 3);
-                    if !pv.valid {
+                    if !pv.is_valid {
                         saw_invalid = true;
                     }
                 }

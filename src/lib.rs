@@ -22,7 +22,6 @@ pub mod pixel;
 /// Raster Style render plans, expressions, color maps and image encoding.
 pub mod render;
 pub mod request;
-pub mod resource;
 /// Validated Raster Style 3.0 JSON/Q3 documents and compilation.
 pub mod style;
 pub mod tiler;
@@ -30,3 +29,4 @@ pub mod tiler;
 pub mod tms;
 /// Coordinate reprojection and spatial resampling of raster images.
 pub mod warp;
+pub mod work_budget;

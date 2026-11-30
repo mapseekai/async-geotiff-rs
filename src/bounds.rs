@@ -70,8 +70,8 @@ pub struct GeoTransform(pub Affine);
 
 impl GeoTransform {
     /// Construct from GDAL coefficients `[x_origin, x_scale, x_skew, y_origin, y_skew, y_scale]`.
-    pub fn from_gdal(gt: &[f64; 6]) -> Self {
-        Self(Affine::from_gdal(gt))
+    pub fn from_gdal(coefficients: &[f64; 6]) -> Self {
+        Self(Affine::from_gdal(coefficients))
     }
 
     /// Transform pixel coordinates, with integer coordinates at pixel corners.
@@ -86,8 +86,8 @@ impl GeoTransform {
     }
 
     /// Scale pixel-space column and row coordinates before mapping to the CRS.
-    pub fn scaled(&self, sx: f64, sy: f64) -> Self {
-        Self(self.0 * Affine::scale(sx, Some(sy)))
+    pub fn scaled(&self, scale_x: f64, scale_y: f64) -> Self {
+        Self(self.0 * Affine::scale(scale_x, Some(scale_y)))
     }
 
     /// Return the world-to-pixel transform, or `None` for a singular transform.
@@ -183,7 +183,7 @@ mod tests {
     }
 
     #[test]
-    fn window_for_bbox_clamps_correctly() {
+    fn window_for_bbox_maps_north_up_bounds() {
         let gt = GeoTransform::from_gdal(&[0.0, 1.0, 0.0, 100.0, 0.0, -1.0]);
         let bbox = Bbox::new(10.0, 50.0, 30.0, 90.0);
         let (c, r, w, h) = gt.window_for_bbox(&bbox).unwrap();

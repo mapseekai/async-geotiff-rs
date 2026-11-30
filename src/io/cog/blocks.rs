@@ -13,7 +13,7 @@ use crate::error::{AgError, AgResult};
 use crate::io::block_cache::{
     BlockCache, BlockKey, BlockKind, Claim, DecodedBlock, InflightGuard, PendingBlock,
 };
-use crate::io::window::{IfdInfo, ValidatedIfdInfo};
+use crate::io::window::{IfdInfo, ValidatedIfd};
 #[cfg(feature = "perf-tracing")]
 use crate::perf::duration_ms;
 
@@ -23,7 +23,7 @@ use super::{CogReader, MAX_PREFETCH_TASKS};
 /// `(tx0..=tx1, ty0..=ty1)`, clamped to the IFD's tile grid and excluding the
 /// inner (already-read) rectangle.
 pub(super) fn ring_coords(
-    info: &IfdInfo<ValidatedIfdInfo>,
+    info: &IfdInfo<ValidatedIfd>,
     (tx0, tx1): (u32, u32),
     (ty0, ty1): (u32, u32),
     ring: i64,
@@ -87,7 +87,7 @@ fn validate_compressed_ranges(
         1
     };
     let tiles_per_band = cols.checked_mul(rows).ok_or_else(invalid)?;
-    let mut total = 0u64;
+    let mut total_bytes = 0u64;
     for &(x, y) in coords {
         if x >= cols || y >= rows {
             return Err(invalid());
@@ -102,24 +102,24 @@ fn validate_compressed_ranges(
                 .and_then(|n| n.checked_add(tile))
                 .ok_or_else(invalid)?;
             let offset = *offsets.get(index).ok_or_else(invalid)?;
-            let count = *counts.get(index).ok_or_else(invalid)?;
-            offset.checked_add(count).ok_or_else(invalid)?;
-            total = total.checked_add(count).ok_or_else(invalid)?;
-            if total > max_bytes {
+            let byte_count = *counts.get(index).ok_or_else(invalid)?;
+            offset.checked_add(byte_count).ok_or_else(invalid)?;
+            total_bytes = total_bytes.checked_add(byte_count).ok_or_else(invalid)?;
+            if total_bytes > max_bytes {
                 return Err(invalid());
             }
         }
     }
-    Ok(total)
+    Ok(total_bytes)
 }
 
 /// Conservative compressed, decoded and decoder-copy allowance for a batch.
 pub(super) fn block_work_bytes(
     ifd: &ImageFileDirectory,
     coords: &[(usize, usize)],
-    limit: u64,
+    max_compressed_bytes: u64,
 ) -> AgResult<u64> {
-    let compressed = validate_compressed_ranges(ifd, coords, limit)?;
+    let compressed_bytes = validate_compressed_ranges(ifd, coords, max_compressed_bytes)?;
     let sample_bytes =
         u64::from(ifd.bits_per_sample().iter().copied().max().unwrap_or(8)).div_ceil(8);
     let mut width = u64::from(ifd.tile_width().unwrap_or(ifd.image_width()));
@@ -131,20 +131,20 @@ pub(super) fn block_work_bytes(
         width = width.div_ceil(32) * 32;
         height = height.div_ceil(32) * 32;
     }
-    let decoded = (coords.len() as u64)
+    let decoded_bytes = (coords.len() as u64)
         .checked_mul(width)
         .and_then(|n| n.checked_mul(height))
         .and_then(|n| n.checked_mul(u64::from(ifd.samples_per_pixel())))
         .and_then(|n| n.checked_mul(sample_bytes));
-    let workspace = if ifd.compression() == async_tiff::tags::Compression::ZSTD {
+    let workspace_bytes = if ifd.compression() == async_tiff::tags::Compression::ZSTD {
         256 * 1024 // single-pass context; no advertised-window allocation
     } else {
         64 * 1024
     };
-    decoded
+    decoded_bytes
         .and_then(|n| n.checked_mul(8))
-        .and_then(|n| n.checked_add((coords.len() as u64).saturating_mul(workspace)))
-        .and_then(|n| n.checked_add(compressed.saturating_mul(2)))
+        .and_then(|n| n.checked_add((coords.len() as u64).saturating_mul(workspace_bytes)))
+        .and_then(|n| n.checked_add(compressed_bytes.saturating_mul(2)))
         .ok_or_else(|| AgError::ResourceLimit("block work estimate overflow".into()))
 }
 
@@ -169,8 +169,8 @@ pub(super) async fn prefetch_blocks(
     reader: &ObjectReader,
     redact_errors: bool,
     max_compressed_bytes: u64,
-    work_budget: &crate::resource::WorkBudget,
-    metadata_guard: &Arc<Vec<crate::resource::WorkReservation>>,
+    work_budget: &crate::work_budget::WorkBudget,
+    metadata_guard: &Arc<Vec<crate::work_budget::WorkReservation>>,
 ) {
     let estimate = match block_work_bytes(ifd, coords, max_compressed_bytes) {
         Ok(estimate) => estimate,
@@ -231,7 +231,7 @@ pub(super) async fn prefetch_blocks(
                     let _permit = permit;
                     let _work = work;
                     let _metadata_guard = metadata_guard;
-                    crate::io::decode::decode_one(tile, decode_dimensions)
+                    crate::io::decode::decode_tile(tile, decode_dimensions)
                 })
                 .await
                 .map_err(|e| AgError::Tiff(format!("join: {e}")))??;
@@ -251,13 +251,13 @@ impl CogReader {
     /// then decodes each miss exactly once via the cache's single-flight.
     /// `read_window` has already checked this IFD and these coordinates with
     /// `block_work_bytes` before reserving `work`. Each fetch is a subset.
-    pub(super) async fn blocks_for(
+    pub(super) async fn load_blocks(
         &self,
         level: usize,
         kind: BlockKind,
         ifd: &ImageFileDirectory,
         coords: &[(usize, usize)],
-        work: &crate::resource::WorkReservation,
+        work: &crate::work_budget::WorkReservation,
     ) -> AgResult<Vec<Arc<DecodedBlock>>> {
         #[cfg(feature = "perf-tracing")]
         let started = Instant::now();
@@ -272,14 +272,14 @@ impl CogReader {
             });
         }
         let mut resolved: Vec<Option<Arc<DecodedBlock>>> = Vec::with_capacity(keys.len());
-        let mut miss_idx: Vec<usize> = Vec::with_capacity(keys.len());
+        let mut miss_indices: Vec<usize> = Vec::with_capacity(keys.len());
         let mut miss_coords: Vec<(usize, usize)> = Vec::with_capacity(keys.len());
         for (i, k) in keys.iter().enumerate() {
             match self.block_cache.get(k).await {
                 Some(b) => resolved.push(Some(b)),
                 None => {
                     resolved.push(None);
-                    miss_idx.push(i);
+                    miss_indices.push(i);
                     miss_coords.push(coords[i]);
                 }
             }
@@ -287,17 +287,17 @@ impl CogReader {
         #[cfg(feature = "perf-tracing")]
         let cache_probe_done = started.elapsed();
         #[cfg(feature = "perf-tracing")]
-        let cache_hits = keys.len().saturating_sub(miss_idx.len());
+        let cache_hits = keys.len().saturating_sub(miss_indices.len());
         #[cfg(feature = "perf-tracing")]
         let mut owned_count = 0usize;
         #[cfg(feature = "perf-tracing")]
         let mut pending_count = 0usize;
         #[cfg(feature = "perf-tracing")]
-        let mut fetch_ms = Duration::ZERO;
+        let mut fetch_duration = Duration::ZERO;
         #[cfg(feature = "perf-tracing")]
-        let mut decode_ms = Duration::ZERO;
+        let mut decode_duration = Duration::ZERO;
         #[cfg(feature = "perf-tracing")]
-        let mut pending_wait_ms = Duration::ZERO;
+        let mut pending_wait = Duration::ZERO;
 
         // Retry loop: claim → fetch+resolve owned → await pending.
         // Pending waiters that observe Ok(None) (owner aborted) re-enter the
@@ -305,7 +305,7 @@ impl CogReader {
         // Each pass preserves the deadlock-freedom invariant: all owned guards are
         // resolved (JoinSet drained) before any pending awaits begin.
         const MAX_CANCEL_RETRIES: u8 = 3;
-        let mut retry: Vec<(usize, (usize, usize))> = miss_idx
+        let mut retry: Vec<(usize, (usize, usize))> = miss_indices
             .iter()
             .zip(miss_coords.iter())
             .map(|(&mi, &coord)| (mi, coord))
@@ -341,7 +341,7 @@ impl CogReader {
                     .await
                     .map_err(|e| transport_error(&e, self.redact_transport_errors))?;
                 crate::perf_trace! {
-                    fetch_ms += fetch_started.elapsed();
+                    fetch_duration += fetch_started.elapsed();
                 }
                 // Decode owned misses CONCURRENTLY (bounded by the CPU limiter).
                 // `try_get_with` single-flights each block's decode + insert;
@@ -378,7 +378,7 @@ impl CogReader {
                                 let wait_started = Instant::now();
                                 let permit = sem.acquire().await?;
                                 #[cfg(feature = "perf-tracing")]
-                                let cpu_wait_ms = wait_started.elapsed();
+                                let cpu_wait = wait_started.elapsed();
                                 #[cfg(feature = "perf-tracing")]
                                 let job_started = Instant::now();
                                 let arr = tokio::task::spawn_blocking(move || {
@@ -386,21 +386,21 @@ impl CogReader {
                                     let _work = work;
                                     let _metadata_guard = metadata_guard;
                                     crate::request::RequestContext::run_blocking(request, || {
-                                        crate::io::decode::decode_one(tile, decode_dimensions)
+                                        crate::io::decode::decode_tile(tile, decode_dimensions)
                                     })
                                 })
                                 .await
                                 .map_err(|e| AgError::Tiff(format!("join: {e}")))??;
                                 #[cfg(feature = "perf-tracing")]
-                                let decode_job_ms = job_started.elapsed();
+                                let decode_job = job_started.elapsed();
                                 crate::perf_trace! {
                                     tracing::debug!(
                                         level = log_level,
                                         kind = ?log_kind,
                                         tx = log_tx,
                                         ty = log_ty,
-                                        cpu_wait_ms = duration_ms(cpu_wait_ms),
-                                        decode_job_ms = duration_ms(decode_job_ms),
+                                        cpu_wait_ms = duration_ms(cpu_wait),
+                                        decode_job_ms = duration_ms(decode_job),
                                         total_ms = duration_ms(decode_started.elapsed()),
                                         "decode_block timing"
                                     );
@@ -426,7 +426,7 @@ impl CogReader {
                     resolved[mi] = Some(block);
                 }
                 crate::perf_trace! {
-                    decode_ms += decode_started.elapsed();
+                    decode_duration += decode_started.elapsed();
                 }
             }
 
@@ -452,7 +452,7 @@ impl CogReader {
                 }
             }
             crate::perf_trace! {
-                pending_wait_ms += pending_started.elapsed();
+                pending_wait += pending_started.elapsed();
             }
 
             if !next_retry.is_empty() {
@@ -471,15 +471,15 @@ impl CogReader {
                 kind = ?kind,
                 requested = keys.len(),
                 cache_hits,
-                cache_misses = miss_idx.len(),
+                cache_misses = miss_indices.len(),
                 owned = owned_count,
                 pending = pending_count,
                 cache_probe_ms = duration_ms(cache_probe_done),
-                fetch_ms = duration_ms(fetch_ms),
-                decode_ms = duration_ms(decode_ms),
-                pending_wait_ms = duration_ms(pending_wait_ms),
+                fetch_ms = duration_ms(fetch_duration),
+                decode_ms = duration_ms(decode_duration),
+                pending_wait_ms = duration_ms(pending_wait),
                 total_ms = duration_ms(started.elapsed()),
-                "blocks_for timing"
+                "load_blocks timing"
             );
         }
         resolved
@@ -501,7 +501,7 @@ impl CogReader {
             return;
         }
         // Speculation never queues ahead of a waiting foreground window.
-        let Ok(read_permit) = Arc::clone(&self.reads).try_acquire_owned() else {
+        let Ok(read_permit) = Arc::clone(&self.read_limiter).try_acquire_owned() else {
             return;
         };
         let ring_width = u64::from(self.prefetch_ring) * 2;
@@ -534,7 +534,7 @@ impl CogReader {
             Ok(idx) => targets.push((BlockKind::Data, idx)),
             Err(_) => return, // slot decrements via drop
         }
-        if let Some(Some(idx)) = self.mask_ifds.get(level) {
+        if let Some(Some(idx)) = self.mask_ifd_indices.get(level) {
             let data = &self.tiff.ifds()[targets[0].1];
             let mask = &self.tiff.ifds()[*idx];
             // The speculative ring is expressed in data block coordinates.

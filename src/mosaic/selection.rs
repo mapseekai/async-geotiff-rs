@@ -50,7 +50,7 @@ pub enum NonEmptyReducer {}
 
 pub struct Reducer<State = EmptyReducer> {
     method: PixelSelection,
-    rank: usize,
+    rank_channel: usize,
     /// `(bands, h, w)` accumulator — `None` until first feed.
     /// First/Highest/Lowest: the running result. Mean: the running **mean**.
     acc: Option<Array3<f64>>,
@@ -78,7 +78,7 @@ impl Reducer<EmptyReducer> {
     pub fn new(method: PixelSelection) -> Self {
         Self {
             method,
-            rank: 0,
+            rank_channel: 0,
             acc: None,
             acc_mask: None,
             count: None,
@@ -92,18 +92,18 @@ impl Reducer<EmptyReducer> {
     }
 
     /// Raster Style uses finite, complete tuples and an explicit ranking channel.
-    pub(crate) fn new_raster(method: PixelSelection, rank: usize) -> Self {
+    pub(crate) fn with_rank_channel(method: PixelSelection, rank_channel: usize) -> Self {
         Self {
-            rank,
+            rank_channel,
             ..Self::new(method)
         }
     }
 
-    pub fn feed(mut self, img: &ImageData) -> AgResult<Reducer<NonEmptyReducer>> {
-        self.feed_impl(img)?;
+    pub fn feed(mut self, image: &ImageData) -> AgResult<Reducer<NonEmptyReducer>> {
+        self.feed_impl(image)?;
         Ok(Reducer {
             method: self.method,
-            rank: self.rank,
+            rank_channel: self.rank_channel,
             acc: self.acc,
             acc_mask: self.acc_mask,
             count: self.count,
@@ -124,8 +124,12 @@ impl<State> Reducer<State> {
     /// rio-tiler) so every selection method reduces over one numeric type;
     /// the composite is narrowed back at render time. The validity mask
     /// combines the asset mask, NoData and finiteness across the entire tuple.
-    fn feed_impl(&mut self, img: &ImageData) -> AgResult<()> {
-        let shape = (img.pixels.bands(), img.pixels.height(), img.pixels.width());
+    fn feed_impl(&mut self, image: &ImageData) -> AgResult<()> {
+        let shape = (
+            image.pixels.bands(),
+            image.pixels.height(),
+            image.pixels.width(),
+        );
         let previous = self
             .acc
             .as_ref()
@@ -133,43 +137,43 @@ impl<State> Reducer<State> {
         if shape.0 == 0
             || shape.1 == 0
             || shape.2 == 0
-            || img
+            || image
                 .mask
                 .as_ref()
                 .is_some_and(|m| m.dim() != (shape.1, shape.2))
             || previous.is_some_and(|a| a.dim() != shape)
-            || self.bbox.is_some_and(|bbox| bbox != img.bbox)
-            || self.crs.as_ref().is_some_and(|crs| crs != &img.crs)
+            || self.bbox.is_some_and(|bbox| bbox != image.bbox)
+            || self.crs.as_ref().is_some_and(|crs| crs != &image.crs)
             || self.transform.is_some_and(|tr| {
                 [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)]
                     .iter()
-                    .any(|&(c, r)| tr.forward(c, r) != img.transform.forward(c, r))
+                    .any(|&(c, r)| tr.forward(c, r) != image.transform.forward(c, r))
             })
         {
             return Err(AgError::Mosaic(
                 "assets must have matching nonempty shapes, masks, CRS and pixel grids".into(),
             ));
         }
-        if self.rank >= shape.0 {
+        if self.rank_channel >= shape.0 {
             return Err(AgError::query(
                 "/raster:mosaic/rank_channel",
                 "outside the input tuple",
             ));
         }
         // (bands, h, w), borrowed for F64.
-        let arr = img.pixels.as_f64();
+        let arr = image.pixels.as_f64();
         // Normalize whole-tuple validity once for every selection method.
         let mask = Array2::from_shape_fn((shape.1, shape.2), |(r, c)| {
-            img.mask.as_ref().is_none_or(|mask| mask[[r, c]])
+            image.mask.as_ref().is_none_or(|mask| mask[[r, c]])
                 && (0..shape.0).all(|b| {
                     let v = arr[[b, r, c]];
-                    v.is_finite() && img.nodata.is_none_or(|nd| nd.is_nan() || v != nd)
+                    v.is_finite() && image.nodata.is_none_or(|nd| nd.is_nan() || v != nd)
                 })
         });
         if self.bbox.is_none() {
-            self.bbox = Some(img.bbox);
-            self.crs = Some(img.crs.clone());
-            self.transform = Some(img.transform);
+            self.bbox = Some(image.bbox);
+            self.crs = Some(image.crs.clone());
+            self.transform = Some(image.transform);
         }
         match self.method {
             PixelSelection::First => self.feed_first(arr, mask),
@@ -190,33 +194,33 @@ impl<State> Reducer<State> {
                 self.acc_mask = Some(mask);
                 self.acc = Some(arr.into_owned());
             }
-            (Some(acc), Some(am)) => {
+            (Some(acc), Some(acc_mask)) => {
                 let (bands, h, w) = acc.dim();
                 let plane = h * w;
-                if let (Some(acc), Some(am), Some(arr), Some(mask)) = (
+                if let (Some(acc), Some(acc_mask), Some(arr), Some(mask)) = (
                     acc.as_slice_mut(),
-                    am.as_slice_mut(),
+                    acc_mask.as_slice_mut(),
                     arr.as_slice(),
                     mask.as_slice(),
                 ) {
                     for i in 0..plane {
-                        if !am[i] && mask[i] {
+                        if !acc_mask[i] && mask[i] {
                             for b in 0..bands {
                                 let offset = linear_offset(b, plane, i);
                                 acc[offset] = arr[offset];
                             }
-                            am[i] = true;
+                            acc_mask[i] = true;
                             self.remaining_invalid = self.remaining_invalid.saturating_sub(1);
                         }
                     }
                 } else {
                     for y in 0..h {
                         for x in 0..w {
-                            if !am[[y, x]] && mask[[y, x]] {
+                            if !acc_mask[[y, x]] && mask[[y, x]] {
                                 for b in 0..bands {
                                     acc[[b, y, x]] = arr[[b, y, x]];
                                 }
-                                am[[y, x]] = true;
+                                acc_mask[[y, x]] = true;
                                 self.remaining_invalid = self.remaining_invalid.saturating_sub(1);
                             }
                         }
@@ -248,12 +252,12 @@ impl<State> Reducer<State> {
                 if !valid {
                     continue;
                 }
-                let n = count[i] + 1;
-                count[i] = n;
+                let next_count = count[i] + 1;
+                count[i] = next_count;
                 acc_mask[i] = true;
                 for b in 0..bands {
                     let offset = linear_offset(b, plane, i);
-                    mean[offset] = running_mean(mean[offset], arr[offset], n);
+                    mean[offset] = running_mean(mean[offset], arr[offset], next_count);
                 }
             }
         } else {
@@ -261,12 +265,12 @@ impl<State> Reducer<State> {
                 if !valid {
                     continue;
                 }
-                let n = count[[y, x]] + 1;
-                count[[y, x]] = n;
+                let next_count = count[[y, x]] + 1;
+                count[[y, x]] = next_count;
                 acc_mask[[y, x]] = true;
                 for b in 0..bands {
                     let index = [b, y, x];
-                    mean[index] = running_mean(mean[index], arr[index], n);
+                    mean[index] = running_mean(mean[index], arr[index], next_count);
                 }
             }
         }
@@ -278,12 +282,12 @@ impl<State> Reducer<State> {
                 self.acc_mask = Some(mask);
                 self.acc = Some(arr.into_owned());
             }
-            (Some(acc), Some(am)) => {
+            (Some(acc), Some(acc_mask)) => {
                 let (bands, h, w) = acc.dim();
                 let plane = h * w;
-                if let (Some(acc), Some(am), Some(arr), Some(mask)) = (
+                if let (Some(acc), Some(acc_mask), Some(arr), Some(mask)) = (
                     acc.as_slice_mut(),
-                    am.as_slice_mut(),
+                    acc_mask.as_slice_mut(),
                     arr.as_slice(),
                     mask.as_slice(),
                 ) {
@@ -292,19 +296,19 @@ impl<State> Reducer<State> {
                             continue;
                         }
                         // Compare on the configured channel; replace the whole tuple.
-                        let replace = if !am[i] {
+                        let replace = if !acc_mask[i] {
                             true
                         } else if want_high {
-                            arr[self.rank * plane + i] > acc[self.rank * plane + i]
+                            arr[self.rank_channel * plane + i] > acc[self.rank_channel * plane + i]
                         } else {
-                            arr[self.rank * plane + i] < acc[self.rank * plane + i]
+                            arr[self.rank_channel * plane + i] < acc[self.rank_channel * plane + i]
                         };
                         if replace {
                             for b in 0..bands {
                                 let offset = linear_offset(b, plane, i);
                                 acc[offset] = arr[offset];
                             }
-                            am[i] = true;
+                            acc_mask[i] = true;
                         }
                     }
                 } else {
@@ -314,18 +318,18 @@ impl<State> Reducer<State> {
                                 continue;
                             }
                             // Compare on the configured channel; replace the whole tuple.
-                            let replace = if !am[[y, x]] {
+                            let replace = if !acc_mask[[y, x]] {
                                 true
                             } else if want_high {
-                                arr[[self.rank, y, x]] > acc[[self.rank, y, x]]
+                                arr[[self.rank_channel, y, x]] > acc[[self.rank_channel, y, x]]
                             } else {
-                                arr[[self.rank, y, x]] < acc[[self.rank, y, x]]
+                                arr[[self.rank_channel, y, x]] < acc[[self.rank_channel, y, x]]
                             };
                             if replace {
                                 for b in 0..bands {
                                     acc[[b, y, x]] = arr[[b, y, x]];
                                 }
-                                am[[y, x]] = true;
+                                acc_mask[[y, x]] = true;
                             }
                         }
                     }
@@ -346,8 +350,8 @@ impl<State> Reducer<State> {
 }
 
 impl Reducer<NonEmptyReducer> {
-    pub fn feed(&mut self, img: &ImageData) -> AgResult<()> {
-        self.feed_impl(img)
+    pub fn feed(&mut self, image: &ImageData) -> AgResult<()> {
+        self.feed_impl(image)
     }
 
     /// Collapse the fed assets into one image, preserving the composite mask.

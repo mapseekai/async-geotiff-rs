@@ -8,7 +8,7 @@ const examples = new URL("../../examples/", pathToFileURL(__filename));
 const TILE_SCHEMA = "https://mapseekai.github.io/raster-style/extensions/raster/tile/v1.0.0/schema.json";
 const MOSAIC_SCHEMA = "https://mapseekai.github.io/raster-style/extensions/raster/mosaic/v1.0.0/schema.json";
 
-async function check(viewer, {
+async function checkViewerScenario(viewer, {
   method = null,
   defaultStretch = "none",
   invalidFields = null,
@@ -103,10 +103,10 @@ async function check(viewer, {
   run();
   assert.ok(assets.has(new URL("raster-style-params.js", location).href));
   const flush = async () => { for (let i=0;i<10;i++) await Promise.resolve(); };
-  const reply = (part, data, bands) => {
-    const call = pending.find(p=>p.url.includes(part)); assert.ok(call, `${viewer}: missing ${part}`);
+  const reply = (urlFragment, payload, bands) => {
+    const call = pending.find(p => p.url.includes(urlFragment)); assert.ok(call, `${viewer}: missing ${urlFragment}`);
     pending.splice(pending.indexOf(call), 1);
-    call.resolve({ok:true,json:async()=>data,headers:{get:name=>name === "x-raster-bands" ? bands ?? null : name === "x-raster-default-stretch" ? defaultStretch : null}});
+    call.resolve({ok:true,json:async()=>payload,headers:{get:name=>name === "x-raster-bands" ? bands ?? null : name === "x-raster-default-stretch" ? defaultStretch : null}});
   };
   assert.equal(requests.length,0,`${viewer}: raster fetched during bootstrap`);
   maps.forEach(map=>map.emitLoad());
@@ -138,9 +138,8 @@ async function check(viewer, {
     assert.equal(maps[0].options.zoom, 2);
     assert.deepEqual(permalinks, []);
   }
-  const fields = viewer === "maplibre" ? "controls" : "c";
   // A user's None selection survives later metadata, including UInt16 defaults.
-  vm.runInContext(`${fields}.stretch.value = "none"`, context);
+  vm.runInContext('controls.stretch.value = "none"', context);
   for (const change of elements.get("stretch").events.change ?? []) await change();
   const bounds = vm.runInContext("flyToDataset()", context);
   reply("/bounds", [0,0,1,1], "1"); await bounds;
@@ -159,7 +158,7 @@ async function check(viewer, {
     await Promise.all([previous, latest]);
     assert.equal(JSON.stringify(fits), "[[[30,20],[31,21]]]", "only the latest dataset may reposition the map");
   }
-  vm.runInContext(`${fields}.expression.value = "b1+b1;b1;b1"; ${fields}.stretch.value = "linear"; ${fields}.rescale.value = "0,100;0,200;0,300"`, context);
+  vm.runInContext('controls.expression.value = "b1+b1;b1;b1"; controls.stretch.value = "linear"; controls.rescale.value = "0,100;0,200;0,300"', context);
   let generated = vm.runInContext("tileUrl()", context);
   let params = new URL(generated).searchParams;
   assert.equal(params.get("type"), "rgb");
@@ -171,7 +170,7 @@ async function check(viewer, {
   assert.equal(params.has("stretch"), false);
   assert.equal(params.has("pc"), false);
   for (const [method, key, value] of [["none",null,null],["linear","rescale","0,100"],["minmax",null,null],["percentile","percentiles","2,98"],["stddev","stddev","2"],["histogram_equalization",null,null],["curve","curves","[[[0,0],[128,0.5],[255,1]]]"]]) {
-    vm.runInContext(`${fields}.stretch.value = ${JSON.stringify(method)}; syncStretchUi()`, context);
+    vm.runInContext(`controls.stretch.value = ${JSON.stringify(method)}; syncStretchUi()`, context);
     const query = new URL(vm.runInContext("tileUrl()", context)).searchParams;
     assert.equal(query.get("method"),method);
     if (key) assert.equal(query.get(key),value);
@@ -179,8 +178,8 @@ async function check(viewer, {
       if (other !== key) assert.equal(query.has(other),false,`${viewer}: stale ${other} with ${method}`);
     }
   }
-  vm.runInContext(`${fields}.stretch.value = "linear"`, context);
-  vm.runInContext(`${fields}.opacity.value = "0.4"`, context);
+  vm.runInContext('controls.stretch.value = "linear"', context);
+  vm.runInContext('controls.opacity.value = "0.4"', context);
   assert.equal(new URL(vm.runInContext("tileUrl()", context)).searchParams.get("opacity"), "0.4");
   elements.get("expression").value = "";
   elements.get("dataset").value = "a + 雪.tif";
@@ -196,13 +195,13 @@ async function check(viewer, {
   assert.equal(rgb.searchParams.has("colormap_name"), false);
   assert.equal(rgb.searchParams.get("extension_fields"),
     '{"raster:tile":{"format":"webp","lossless":true,"tilesize":64}}');
-  const maplibre = viewer === "maplibre";
+  const isMaplibre = viewer === "maplibre";
   assert.deepEqual([...rgb.searchParams.keys()], [
-    ...(maplibre ? [] : ["_v"]),
+    ...(isMaplibre ? [] : ["_v"]),
     "bidx", "bidx", "bidx", "dataset", "extension_fields", "extensions", "method",
-    ...(maplibre ? ["mode"] : []),
+    ...(isMaplibre ? ["mode"] : []),
     "opacity", "reproject", "resampling", "rescale", "rescale", "rescale", "type", "version",
-    ...(maplibre ? ["_v"] : [])
+    ...(isMaplibre ? ["_v"] : [])
   ]);
   elements.get("bidx").value = "";
   elements.get("format").value = "";
@@ -213,7 +212,7 @@ async function check(viewer, {
   assert.deepEqual(pseudocolor.searchParams.getAll("bidx"), ["1"]);
   assert.deepEqual(pseudocolor.searchParams.getAll("rescale"), ["0,100"]);
 
-  if (maplibre) {
+  if (isMaplibre) {
     vm.runInContext('controls.mode.value = "mosaic"; controls.stage.value = "after_channels"; controls.pixelSelection.value = "highest"; controls.rankChannel.value = "2"; syncSourceUi()', context);
     generated = vm.runInContext("tileUrl()", context);
     params = new URL(generated).searchParams;
@@ -232,27 +231,27 @@ async function check(viewer, {
     const before = requests.length;
     vm.runInContext('controls.expression.value = "b1+10"; controls.rescale.value = "0,10000"; controls.pixelSelection.value = "highest"; controls.rankChannel.value = "1"; document.getElementById("style-form").requestSubmit()', context);
     assert.ok(requests.length > before, "MapLibre dropped Apply while tiles were loading");
-    const latest = new URL(requests.at(-1)).searchParams;
-    assert.equal(latest.get("expression"), "b1+10");
-    assert.equal(latest.get("rescale"), "0,10000");
-    const latestMosaic = JSON.parse(latest.get("extension_fields"))["raster:mosaic"];
+    const latestParams = new URL(requests.at(-1)).searchParams;
+    assert.equal(latestParams.get("expression"), "b1+10");
+    assert.equal(latestParams.get("rescale"), "0,10000");
+    const latestMosaic = JSON.parse(latestParams.get("extension_fields"))["raster:mosaic"];
     assert.equal(latestMosaic.pixel_selection, "highest");
     assert.equal(latestMosaic.stage, "after_channels");
   }
   console.log(`${viewer}: delayed metadata, default ${defaultStretch}, explicit ${method ?? "auto"} passed`);
 }
 module.exports = async function checkViewer(viewer) {
-  await check(viewer);
-  await check(viewer, {defaultStretch: "minmax"});
-  await check(viewer, {method: "none", defaultStretch: "minmax"});
+  await checkViewerScenario(viewer);
+  await checkViewerScenario(viewer, {defaultStretch: "minmax"});
+  await checkViewerScenario(viewer, {method: "none", defaultStretch: "minmax"});
   for (const invalidFields of ["{", "null", "[]", "1", '{"raster:tile":null}', '{"raster:mosaic":[]}']) {
-    await check(viewer, {invalidFields});
+    await checkViewerScenario(viewer, {invalidFields});
   }
   if (viewer === "maplibre") {
-    await check(viewer, {page: "http://test/"});
+    await checkViewerScenario(viewer, {page: "http://test/"});
     const page = new URL("maplibre.html", examples);
-    await check(viewer, {page, tileOrigin: "http://127.0.0.1:8080"});
+    await checkViewerScenario(viewer, {page, tileOrigin: "http://127.0.0.1:8080"});
     page.searchParams.set("tile_origin", "http://tiles.test/");
-    await check(viewer, {page, tileOrigin: "http://tiles.test"});
+    await checkViewerScenario(viewer, {page, tileOrigin: "http://tiles.test"});
   }
 };

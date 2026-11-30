@@ -35,31 +35,31 @@ pub fn parse_expression(input: &str) -> AgResult<Vec<Token>> {
     if input.len() > MAX_EXPRESSION_BYTES {
         return Err(AgError::query("expression", "expression is too long"));
     }
-    let toks = lex(input)?;
-    if toks.len() > MAX_EXPRESSION_TOKENS {
+    let lexemes = lex(input)?;
+    if lexemes.len() > MAX_EXPRESSION_TOKENS {
         return Err(AgError::query(
             "expression",
             "expression has too many tokens",
         ));
     }
-    let mut p = Parser {
-        toks: &toks,
+    let mut parser = Parser {
+        lexemes: &lexemes,
         pos: 0,
-        out: Vec::new(),
+        output: Vec::new(),
         depth: 0,
     };
-    p.expr()?;
-    if p.pos != p.toks.len() {
+    parser.expr()?;
+    if parser.pos != parser.lexemes.len() {
         return Err(AgError::query("expression", "unexpected trailing input"));
     }
-    if p.out.is_empty() {
+    if parser.output.is_empty() {
         return Err(AgError::query("expression", "empty expression"));
     }
-    Ok(p.out)
+    Ok(parser.output)
 }
 
 /// Highest 0-indexed band referenced, or None if no band refs.
-pub fn max_band_ref(rpn: &[Token]) -> Option<usize> {
+pub fn max_band_index(rpn: &[Token]) -> Option<usize> {
     rpn.iter()
         .filter_map(|t| match t {
             Token::Band(i) => Some(*i),
@@ -70,7 +70,7 @@ pub fn max_band_ref(rpn: &[Token]) -> Option<usize> {
 
 /// Like [`eval_rpn`] but reuses a caller-provided scratch stack to avoid a
 /// per-call heap allocation in hot per-pixel loops. `stack` is cleared on entry.
-pub(crate) fn eval_rpn_with(rpn: &[Token], bands: &[f64], stack: &mut Vec<f64>) -> f64 {
+pub(crate) fn eval_rpn_with_stack(rpn: &[Token], bands: &[f64], stack: &mut Vec<f64>) -> f64 {
     stack.clear();
     for t in rpn {
         match t {
@@ -97,11 +97,11 @@ pub(crate) fn eval_rpn_with(rpn: &[Token], bands: &[f64], stack: &mut Vec<f64>) 
 }
 
 /// Evaluate RPN given per-pixel band values (`bands[i]` = value of source band i+1).
-/// Caller must validate `max_band_ref < bands.len()` once before the pixel loop;
+/// Caller must validate `max_band_index < bands.len()` once before the pixel loop;
 /// an out-of-range band defensively yields NaN (never panics).
 pub fn eval_rpn(rpn: &[Token], bands: &[f64]) -> f64 {
     let mut stack = Vec::with_capacity(8);
-    eval_rpn_with(rpn, bands, &mut stack)
+    eval_rpn_with_stack(rpn, bands, &mut stack)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -196,15 +196,15 @@ fn lex(s: &str) -> AgResult<Vec<Lexeme>> {
 }
 
 struct Parser<'a> {
-    toks: &'a [Lexeme],
+    lexemes: &'a [Lexeme],
     pos: usize,
-    out: Vec<Token>,
+    output: Vec<Token>,
     depth: usize,
 }
 
 impl<'a> Parser<'a> {
     fn peek(&self) -> Option<&Lexeme> {
-        self.toks.get(self.pos)
+        self.lexemes.get(self.pos)
     }
     fn expr(&mut self) -> AgResult<()> {
         self.term()?;
@@ -216,7 +216,7 @@ impl<'a> Parser<'a> {
             };
             self.pos += 1;
             self.term()?;
-            self.out.push(t);
+            self.output.push(t);
         }
         Ok(())
     }
@@ -230,7 +230,7 @@ impl<'a> Parser<'a> {
             };
             self.pos += 1;
             self.factor()?;
-            self.out.push(t);
+            self.output.push(t);
         }
         Ok(())
     }
@@ -247,20 +247,20 @@ impl<'a> Parser<'a> {
         match self.peek() {
             Some(Lexeme::Num(n)) => {
                 let n = *n;
-                self.out.push(Token::Num(n));
+                self.output.push(Token::Num(n));
                 self.pos += 1;
                 Ok(())
             }
             Some(Lexeme::Band(i)) => {
                 let i = *i;
-                self.out.push(Token::Band(i));
+                self.output.push(Token::Band(i));
                 self.pos += 1;
                 Ok(())
             }
             Some(Lexeme::Minus) => {
                 self.pos += 1;
                 self.factor()?;
-                self.out.push(Token::Neg);
+                self.output.push(Token::Neg);
                 Ok(())
             }
             Some(Lexeme::LParen) => {
@@ -314,9 +314,9 @@ mod tests {
         assert!(!v.is_finite(), "expected inf/nan, got {v}");
     }
     #[test]
-    fn max_band_ref_reports_highest() {
-        assert_eq!(max_band_ref(&rpn("(b5-b4)/(b5+b4)")), Some(4));
-        assert_eq!(max_band_ref(&rpn("1+2")), None);
+    fn max_band_index_reports_highest() {
+        assert_eq!(max_band_index(&rpn("(b5-b4)/(b5+b4)")), Some(4));
+        assert_eq!(max_band_index(&rpn("1+2")), None);
     }
     #[test]
     fn rejects_empty() {

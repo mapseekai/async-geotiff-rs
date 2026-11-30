@@ -7,25 +7,25 @@ use async_geotiff::{
     crs::Crs,
     pixel::{ImageData, PixelData},
     render::render,
-    style::{params::compile, TileStyle},
+    style::{tile_style::compile, TileStyle},
 };
 use ndarray::{s, Array2, Array3};
 use raster::pixels;
 use serde_json::json;
 
-fn image(pixels: PixelData, mask: Option<Array2<bool>>) -> ImageData {
-    let (h, w) = (pixels.height(), pixels.width());
+fn test_image(pixels: PixelData, mask: Option<Array2<bool>>) -> ImageData {
+    let (height, width) = (pixels.height(), pixels.width());
     ImageData {
         pixels,
         mask,
-        bbox: Bbox::new(0.0, 0.0, w as f64, h as f64),
+        bbox: Bbox::new(0.0, 0.0, width as f64, height as f64),
         crs: Crs::epsg(4326),
-        transform: GeoTransform::from_gdal(&[0.0, 1.0, 0.0, h as f64, 0.0, -1.0]),
+        transform: GeoTransform::from_gdal(&[0.0, 1.0, 0.0, height as f64, 0.0, -1.0]),
         nodata: None,
     }
 }
 
-fn alphas(image: &ImageData, query: &str) -> Vec<u8> {
+fn rendered_alphas(image: &ImageData, query: &str) -> Vec<u8> {
     let style = compile(&TileStyle::from_raster_query(query).unwrap()).unwrap();
     let bytes = render(image, &style).unwrap();
     image::load_from_memory(&bytes)
@@ -38,7 +38,7 @@ fn alphas(image: &ImageData, query: &str) -> Vec<u8> {
 
 #[test]
 fn fractional_nodata_does_not_mask_integer_rgb() {
-    let img = image(
+    let img = test_image(
         PixelData::U8(Array3::from_shape_vec((3, 1, 1), vec![1, 100, 200]).unwrap()),
         None,
     );
@@ -46,10 +46,10 @@ fn fractional_nodata_does_not_mask_integer_rgb() {
         "version=3.0&type=rgb&nodata=1.5&bidx=1&bidx=2&bidx=3",
         "version=3.0&type=rgb&nodata=1.5&bidx=1&bidx=2&bidx=3&color_formula=gamma%20rgb%201",
     ] {
-        assert_eq!(alphas(&img, query), vec![255], "{query}");
+        assert_eq!(rendered_alphas(&img, query), vec![255], "{query}");
     }
     assert_eq!(
-        alphas(&img, "version=3.0&type=rgb&nodata=1&bidx=1&bidx=2&bidx=3"),
+        rendered_alphas(&img, "version=3.0&type=rgb&nodata=1&bidx=1&bidx=2&bidx=3"),
         vec![0]
     );
 }
@@ -67,8 +67,8 @@ fn rgb_render_honors_strided_masks() {
             PixelData::U16(Array3::from_elem((3, 2, 2), 100)),
         ] {
             assert_eq!(
-                alphas(
-                    &image(pixels, Some(mask.clone())),
+                rendered_alphas(
+                    &test_image(pixels, Some(mask.clone())),
                     "version=3.0&type=rgb&bidx=1&bidx=2&bidx=3"
                 ),
                 expected
@@ -84,20 +84,20 @@ fn generic_render_masks_infinite_nodata() {
         (f32::NEG_INFINITY, "version=3.0&type=gray&bidx=1"),
         (f32::NAN, "version=3.0&type=gray&nodata=nan&bidx=1"),
     ] {
-        let img = image(
+        let img = test_image(
             PixelData::F32(Array3::from_shape_vec((1, 1, 2), vec![sentinel, 10.0]).unwrap()),
             None,
         );
-        assert_eq!(alphas(&img, query), vec![0, 255], "{query}");
+        assert_eq!(rendered_alphas(&img, query), vec![0, 255], "{query}");
     }
 }
 
 #[test]
-fn composite_get_masks_infinite_nodata() {
+fn composite_masks_infinite_nodata() {
     for nd in [f64::INFINITY, f64::NEG_INFINITY] {
-        let img = image(PixelData::F64(Array3::from_elem((1, 1, 1), nd)), None);
+        let img = test_image(PixelData::F64(Array3::from_elem((1, 1, 1), nd)), None);
         assert_eq!(
-            alphas(
+            rendered_alphas(
                 &img,
                 "version=3.0&type=pseudocolor&bidx=1&colormap_name=viridis"
             ),
