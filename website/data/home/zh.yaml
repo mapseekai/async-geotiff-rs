@@ -9,7 +9,7 @@ hero:
   lead: 纯 Rust 栅格库，无需 GDAL 即可异步读取云优化 GeoTIFF、执行重投影、应用 Raster Style 3.0 并编码地图瓦片。
   actions:
     - { label: 快速开始, url: docs/get-started/, icon: fa-solid fa-rocket, style: primary }
-    - { label: 查看 GitHub, url: 'https://github.com/mapseekai/async-geotiff-rs', icon: fa-brands fa-github, style: ghost }
+    - { label: 查看 GitHub, url: 'https://github.com/mapseekai/async-geotiff', icon: fa-brands fa-github, style: ghost }
     - { label: API 文档, url: 'https://docs.rs/async-geotiff', icon: fa-solid fa-code, style: ghost }
 
 cards:

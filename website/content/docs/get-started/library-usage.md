@@ -19,7 +19,7 @@ async-geotiff = "0.14.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-To omit system `libproj` while keeping mosaic APIs, set `default-features = false, features = ["mosaic"]` (general CRS transforms are then disabled). For a local checkout, replace `version` with `path = "../async-geotiff-rs"`.
+To omit system `libproj` while keeping mosaic APIs, set `default-features = false, features = ["mosaic"]` (general CRS transforms are then disabled). For a local checkout, replace `version` with `path = "../async-geotiff"`.
 
 ## Render one tile {#render-one-tile}
 

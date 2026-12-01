@@ -561,17 +561,17 @@ called out explicitly under a **⚠️ BREAKING** marker.
 - PNG output; example axum server with MapLibre / OpenLayers / Leaflet
   viewers and a local `data/*.tif` dataset picker.
 
-[Unreleased]: https://github.com/mapseekai/async-geotiff-rs/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/mapseekai/async-geotiff/compare/v0.14.0...HEAD
 
-[0.14.0]: https://github.com/mapseekai/async-geotiff-rs/releases/tag/v0.14.0
+[0.14.0]: https://github.com/mapseekai/async-geotiff/releases/tag/v0.14.0
 
-[0.13.0]: https://github.com/mapseekai/async-geotiff-rs/releases/tag/v0.13.0
+[0.13.0]: https://github.com/mapseekai/async-geotiff/releases/tag/v0.13.0
 
-[0.12.0]: https://github.com/mapseekai/async-geotiff-rs/releases/tag/v0.12.0
+[0.12.0]: https://github.com/mapseekai/async-geotiff/releases/tag/v0.12.0
 
-[0.11.0]: https://github.com/mapseekai/async-geotiff-rs/releases/tag/v0.11.0
+[0.11.0]: https://github.com/mapseekai/async-geotiff/releases/tag/v0.11.0
 
-[0.10.1]: https://github.com/mapseekai/async-geotiff-rs/releases/tag/v0.10.1
+[0.10.1]: https://github.com/mapseekai/async-geotiff/releases/tag/v0.10.1
 
 [0.10.0]: https://github.com/zwishing/async-geotiff-rs/releases/tag/v0.10.0
 

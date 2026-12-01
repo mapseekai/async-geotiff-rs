@@ -1,6 +1,6 @@
 # async-geotiff
 
-[English](https://github.com/mapseekai/async-geotiff-rs/blob/main/README.md) | 中文 | [文档站](https://async-geotiff-rs.pages.dev/zh/) | [API 文档](https://docs.rs/async-geotiff)
+[English](https://github.com/mapseekai/async-geotiff/blob/main/README.md) | 中文 | [文档站](https://async-geotiff.pages.dev/zh/) | [API 文档](https://docs.rs/async-geotiff)
 
 纯 Rust 异步库，用于读取云优化 GeoTIFF（COG）并按 Raster Style 3.0 规范渲染 XYZ 地图瓦片。
 
@@ -32,7 +32,7 @@ async-geotiff = { version = "0.14.0", default-features = false, features = ["mos
 
 HTTP 服务仅位于 `examples/serve.rs`，库本身不依赖 Axum。业务代码直接调用 `CogReader`、`Tiler` 或 `MosaicTiler`。读取多个数据源时，克隆同一个 `BlockCache` 句柄并为每个 reader 分配唯一的 `source_id`，即可让所有 reader 共享同一份解码块内存预算。
 
-完整代码示例、点查询与数据源快照一致性见[作为库使用](https://async-geotiff-rs.pages.dev/zh/docs/get-started/library-usage/)。
+完整代码示例、点查询与数据源快照一致性见[作为库使用](https://async-geotiff.pages.dev/zh/docs/get-started/library-usage/)。
 
 ### 示例服务
 
@@ -91,7 +91,7 @@ let bytes = tiler.tile(coord, &style).await?;
 curl 'http://127.0.0.1:8080/tiles/WebMercatorQuad/0/0/0.png?version=3.0&type=gray&expression=(b5-b4)%2F(b5%2Bb4)&method=linear&rescale=-1,1'
 ```
 
-完整能力范围与迁移对照见[样式指南](https://async-geotiff-rs.pages.dev/zh/docs/guides/styling/)，破坏性变更记录见 [CHANGELOG.md](https://github.com/mapseekai/async-geotiff-rs/blob/main/CHANGELOG.md)，路由与参数定义见[瓦片 API](https://async-geotiff-rs.pages.dev/zh/docs/reference/tile-api/)。
+完整能力范围与迁移对照见[样式指南](https://async-geotiff.pages.dev/zh/docs/guides/styling/)，破坏性变更记录见 [CHANGELOG.md](https://github.com/mapseekai/async-geotiff/blob/main/CHANGELOG.md)，路由与参数定义见[瓦片 API](https://async-geotiff.pages.dev/zh/docs/reference/tile-api/)。
 
 ## 可选 STAC 示例
 
@@ -106,7 +106,7 @@ cargo run --example serve --features stac
 
 三个变量必须同时设置，且与 `ASYNC_GEOTIFF_MOSAIC` 互斥。它们只在进程启动时读取，HTTP 请求无法将其当作任意目标代理。资产读取继续受默认 `HttpAccessPolicy` 约束（拦截环回、链路本地和云元数据地址）。
 
-STAC 发现限制分页体积与页数（单响应 1 MiB、累计响应 8 MiB、128 页、资产元数据 8 MiB）以及单瓦片资产上限（`MosaicConfig::max_assets_per_tile`）。在 Rust 中配置自定义认证、代理或超时时，将 `reqwest` 0.11 的 `ClientBuilder` 传入 `StacSource::with_http_client_builder`；详情见[镶嵌指南](https://async-geotiff-rs.pages.dev/zh/docs/guides/mosaics/)。
+STAC 发现限制分页体积与页数（单响应 1 MiB、累计响应 8 MiB、128 页、资产元数据 8 MiB）以及单瓦片资产上限（`MosaicConfig::max_assets_per_tile`）。在 Rust 中配置自定义认证、代理或超时时，将 `reqwest` 0.11 的 `ClientBuilder` 传入 `StacSource::with_http_client_builder`；详情见[镶嵌指南](https://async-geotiff.pages.dev/zh/docs/guides/mosaics/)。
 
 ## 支持的瓦片网格与像素类型
 
@@ -176,7 +176,7 @@ CPU 密集型的解码、拼接、重投影和渲染任务在异步信号量保�
 - **保持 `ASYNC_GEOTIFF_MAX_TILE_TASKS` 为默认值**（可用 CPU 并行度，获取失败时回退为 4），除非性能分析证实存在 CPU 争用；设得过低会增加排队延迟。
 - **冷读取采用 single-flight 合并。** 多个并发请求访问同一未缓存块时共享一次获取和解码。如果持有者取消（如客户端断开），等待者会重新发起获取而不是直接报错。
 
-缓存与 CPU 调优见[生产运行](https://async-geotiff-rs.pages.dev/zh/docs/guides/production/)，可复现的本地基准见[本地负载测量](https://async-geotiff-rs.pages.dev/zh/docs/guides/local-workload/)。
+缓存与 CPU 调优见[生产运行](https://async-geotiff.pages.dev/zh/docs/guides/production/)，可复现的本地基准见[本地负载测量](https://async-geotiff.pages.dev/zh/docs/guides/local-workload/)。
 
 ## 可观测性
 
@@ -204,4 +204,4 @@ let s = block_cache.stats(); // BlockCacheStats { hits, misses, decoded, fetched
 
 ## 许可证
 
-MIT，详见 [LICENSE-MIT](https://github.com/mapseekai/async-geotiff-rs/blob/main/LICENSE-MIT)。
+MIT，详见 [LICENSE-MIT](https://github.com/mapseekai/async-geotiff/blob/main/LICENSE-MIT)。

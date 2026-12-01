@@ -19,7 +19,7 @@ async-geotiff = "0.14.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-如需去掉系统 `libproj` 依赖并保留镶嵌 API，可配置 `default-features = false, features = ["mosaic"]`（此时通用 CRS 转换不可用）。本地源码调试可将 `version` 替换为 `path = "../async-geotiff-rs"`。
+如需去掉系统 `libproj` 依赖并保留镶嵌 API，可配置 `default-features = false, features = ["mosaic"]`（此时通用 CRS 转换不可用）。本地源码调试可将 `version` 替换为 `path = "../async-geotiff"`。
 
 ## 渲染一张瓦片 {#render-one-tile}
 

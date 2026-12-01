@@ -21,8 +21,8 @@ env:
   HUGO_MODULE_WORKSPACE: off
   HUGO_CACHEDIR: ${{ github.workspace }}/website/.hugo_cache
   CLOUDFLARE_ACCOUNT_ID: bdebb92ffabb18388b7e2e864d63aee7
-  CLOUDFLARE_PROJECT_NAME: async-geotiff-rs
-  CLOUDFLARE_PAGES_URL: https://async-geotiff-rs.pages.dev/
+  CLOUDFLARE_PROJECT_NAME: async-geotiff
+  CLOUDFLARE_PAGES_URL: https://async-geotiff.pages.dev/
 
 jobs:
   deploy:

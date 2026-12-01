@@ -1,6 +1,6 @@
 # async-geotiff
 
-[中文文档](https://github.com/mapseekai/async-geotiff-rs/blob/main/README.zh-CN.md) | English | [Documentation](https://async-geotiff-rs.pages.dev/) | [API reference](https://docs.rs/async-geotiff)
+[中文文档](https://github.com/mapseekai/async-geotiff/blob/main/README.zh-CN.md) | English | [Documentation](https://async-geotiff.pages.dev/) | [API reference](https://docs.rs/async-geotiff)
 
 Pure-Rust async library for reading Cloud-Optimized GeoTIFFs (COGs) and rendering XYZ map tiles with Raster Style 3.0.
 
@@ -32,7 +32,7 @@ async-geotiff = { version = "0.14.0", default-features = false, features = ["mos
 
 HTTP serving lives only in `examples/serve.rs`; the library does not depend on Axum. Downstream code uses `CogReader`, `Tiler`, or `MosaicTiler` directly. When reading multiple sources, clone one `BlockCache` handle and assign each reader a distinct `source_id` so all readers share one decoded-block byte budget.
 
-See the [library usage guide](https://async-geotiff-rs.pages.dev/docs/get-started/library-usage/) for a complete example, point queries, and source snapshot consistency.
+See the [library usage guide](https://async-geotiff.pages.dev/docs/get-started/library-usage/) for a complete example, point queries, and source snapshot consistency.
 
 ### Example server
 
@@ -91,7 +91,7 @@ Band math example:
 curl 'http://127.0.0.1:8080/tiles/WebMercatorQuad/0/0/0.png?version=3.0&type=gray&expression=(b5-b4)%2F(b5%2Bb4)&method=linear&rescale=-1,1'
 ```
 
-See the [styling guide](https://async-geotiff-rs.pages.dev/docs/guides/styling/) for full capabilities and migration mapping, [CHANGELOG.md](https://github.com/mapseekai/async-geotiff-rs/blob/main/CHANGELOG.md) for breaking changes, and the [tile API reference](https://async-geotiff-rs.pages.dev/docs/reference/tile-api/) for routes and parameters.
+See the [styling guide](https://async-geotiff.pages.dev/docs/guides/styling/) for full capabilities and migration mapping, [CHANGELOG.md](https://github.com/mapseekai/async-geotiff/blob/main/CHANGELOG.md) for breaking changes, and the [tile API reference](https://async-geotiff.pages.dev/docs/reference/tile-api/) for routes and parameters.
 
 ## Optional STAC demo
 
@@ -106,7 +106,7 @@ cargo run --example serve --features stac
 
 All three variables are required and are mutually exclusive with `ASYNC_GEOTIFF_MOSAIC`. They are read only at startup so HTTP queries cannot turn the demo into an arbitrary proxy. Asset fetches still enforce the default `HttpAccessPolicy` (blocking loopback, link-local, and cloud-metadata addresses).
 
-STAC discovery bounds pagination (1 MiB per response, 8 MiB cumulative responses, 128 pages, 8 MiB asset metadata) and asset count (`MosaicConfig::max_assets_per_tile`). For custom authentication, proxies, or timeouts in Rust, pass a configured `reqwest` 0.11 `ClientBuilder` to `StacSource::with_http_client_builder`; see the [mosaics guide](https://async-geotiff-rs.pages.dev/docs/guides/mosaics/) for details.
+STAC discovery bounds pagination (1 MiB per response, 8 MiB cumulative responses, 128 pages, 8 MiB asset metadata) and asset count (`MosaicConfig::max_assets_per_tile`). For custom authentication, proxies, or timeouts in Rust, pass a configured `reqwest` 0.11 `ClientBuilder` to `StacSource::with_http_client_builder`; see the [mosaics guide](https://async-geotiff.pages.dev/docs/guides/mosaics/) for details.
 
 ## Supported grids and pixel types
 
@@ -176,7 +176,7 @@ The shared `BlockCache` defaults to **512 MiB** for resident decoded blocks. Act
 - **Keep `ASYNC_GEOTIFF_MAX_TILE_TASKS` at its default** (available CPU parallelism, fallback 4) unless profiling shows CPU contention; setting it too low adds queueing latency.
 - **Single-flight cold fetches.** Concurrent requests for the same uncached block share one fetch and decode. If the owner cancels (e.g. client disconnect), waiters retry with a new claim instead of failing.
 
-See [production operation](https://async-geotiff-rs.pages.dev/docs/guides/production/) for cache and CPU tuning, and [local workload](https://async-geotiff-rs.pages.dev/docs/guides/local-workload/) for reproducible local measurements.
+See [production operation](https://async-geotiff.pages.dev/docs/guides/production/) for cache and CPU tuning, and [local workload](https://async-geotiff.pages.dev/docs/guides/local-workload/) for reproducible local measurements.
 
 ## Observability
 
@@ -204,4 +204,4 @@ Record boundary metrics (request rate, latency percentiles, HTTP 204 rate) at th
 
 ## License
 
-MIT; see [LICENSE-MIT](https://github.com/mapseekai/async-geotiff-rs/blob/main/LICENSE-MIT).
+MIT; see [LICENSE-MIT](https://github.com/mapseekai/async-geotiff/blob/main/LICENSE-MIT).

@@ -1,4 +1,4 @@
-module github.com/mapseekai/async-geotiff-rs/website
+module github.com/mapseekai/async-geotiff/website
 
 go 1.27.0
 

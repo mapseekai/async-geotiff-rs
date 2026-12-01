@@ -32,7 +32,7 @@ OINK is pinned in `go.mod` and `go.sum`. Do not commit generated `public/`, `res
 ## CI and Cloudflare Pages deployment
 
 - `.github/workflows/docs.yml` runs the strict production build above and uploads `public/` as the `async-geotiff-docs` artifact.
-- `.github/workflows/cloudflare-pages.yml` deploys `website/public` to <https://async-geotiff-rs.pages.dev/> after the `Release` workflow succeeds, when a GitHub Release is published manually, or via `workflow_dispatch`. The completion trigger also handles releases created with `GITHUB_TOKEN` (whose `release` event does not trigger downstream workflows) and deploys the exact release commit.
+- `.github/workflows/cloudflare-pages.yml` deploys `website/public` to <https://async-geotiff.pages.dev/> after the `Release` workflow succeeds, when a GitHub Release is published manually, or via `workflow_dispatch`. The completion trigger also handles releases created with `GITHUB_TOKEN` (whose `release` event does not trigger downstream workflows) and deploys the exact release commit.
 - Required repository secret: `CLOUDFLARE_API_TOKEN` with **Account -> Cloudflare Pages -> Edit** permission. Account and project IDs are passed explicitly in the workflow.
 
 See the [release guide](content/docs/reference/releases.md) for crate packaging and crates.io publication.
