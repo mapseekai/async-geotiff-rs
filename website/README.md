@@ -1,7 +1,6 @@
 # async-geotiff documentation site
 
-This directory contains the bilingual project documentation built with
-[OINK](https://github.com/pgsty/oink) and Hugo Extended.
+Bilingual Hugo Extended documentation site for `async-geotiff`, built with the [OINK](https://github.com/pgsty/oink) theme. Use this guide to preview changes locally, run the CI production check, and understand deployment.
 
 ## Local preview
 
@@ -15,13 +14,11 @@ cd website
 hugo server
 ```
 
-Open <http://localhost:1313/>. The Chinese site is available under `/zh/`.
+Open <http://localhost:1313/> (English) or <http://localhost:1313/zh/> (Chinese).
 
 ## Production check
 
-To reproduce the CI build, use Hugo Extended 0.165.0. Check the installed
-version with `hugo version` before you build. See the
-[documentation build workflow](../.github/workflows/docs.yml).
+To match CI, use Hugo Extended 0.165.0 (`hugo version`). See [`.github/workflows/docs.yml`](../.github/workflows/docs.yml).
 
 ```bash
 cd website
@@ -30,27 +27,12 @@ GOWORK=off HUGO_MODULE_WORKSPACE=off \
   --printPathWarnings --panicOnWarning
 ```
 
-The site pins OINK in `go.mod` and `go.sum`. Do not commit generated
-`public/`, `resources/`, `.hugo_cache/`, or `.hugo_build.lock` files.
+OINK is pinned in `go.mod` and `go.sum`. Do not commit generated `public/`, `resources/`, `.hugo_cache/`, or `.hugo_build.lock`.
 
-## Continuous integration
+## CI and Cloudflare Pages deployment
 
-`.github/workflows/docs.yml` runs the same strict production build and uploads
-`public/` as the `async-geotiff-docs` workflow artifact. The repository is public;
-production documentation is hosted on Cloudflare Pages.
+- `.github/workflows/docs.yml` runs the strict production build above and uploads `public/` as the `async-geotiff-docs` artifact.
+- `.github/workflows/cloudflare-pages.yml` deploys `website/public` to <https://async-geotiff-rs.pages.dev/> after the `Release` workflow succeeds, when a GitHub Release is published manually, or via `workflow_dispatch`. The completion trigger also handles releases created with `GITHUB_TOKEN` (whose `release` event does not trigger downstream workflows) and deploys the exact release commit.
+- Required repository secret: `CLOUDFLARE_API_TOKEN` with **Account -> Cloudflare Pages -> Edit** permission. Account and project IDs are passed explicitly in the workflow.
 
-## Cloudflare Pages releases
-
-`.github/workflows/cloudflare-pages.yml` deploys `website/public` to
-<https://async-geotiff-rs.pages.dev/> after the `Release` workflow succeeds,
-or when a GitHub Release is published manually. The completion trigger also
-covers releases created with `GITHUB_TOKEN`, whose release event does not
-trigger another workflow. The deployed source is the successful release's
-exact commit. Manual deployment remains available through `workflow_dispatch`.
-Before the first release, add the repository secret `CLOUDFLARE_API_TOKEN` with
-the minimum Cloudflare permission **Account → Cloudflare Pages → Edit**. The
-workflow passes the account and project IDs explicitly and never stores the
-token in the repository.
-
-See the bilingual [release guide](content/docs/reference/releases.md) for
-package verification and crates.io publication.
+See the [release guide](content/docs/reference/releases.md) for crate packaging and crates.io publication.

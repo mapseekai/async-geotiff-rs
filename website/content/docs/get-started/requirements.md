@@ -1,33 +1,30 @@
 ---
 title: Requirements
-description: Rust, system libraries, and optional documentation tooling.
+description: Rust toolchain, system libproj, and optional Hugo documentation build prerequisites.
 weight: 10
 ---
 
+Build and runtime prerequisites for the `async-geotiff` crate, its examples, and the Hugo documentation site.
+
 ## Library and examples {#library}
 
-- Rust 1.92 or newer, matching `Cargo.toml`.
-- The default feature set requires system `libproj` 9.x.
-- Git is required when working from the repository.
+- Rust >= 1.92 (matches `rust-version` in `Cargo.toml`).
+- System `libproj` 9.x (required by the default `proj` feature).
+- Git (when building from a repository checkout).
 
-On macOS:
+Install `libproj`:
 
 ```bash
+# macOS
 brew install proj
-```
 
-On Debian or Ubuntu:
-
-```bash
+# Debian / Ubuntu
 sudo apt install libproj-dev libsqlite3-dev libtiff-dev clang
 ```
 
-On other platforms, install `libproj` with the platform's supported package
-manager or build without the default features. The project does not currently
-provide platform-specific Windows installation commands.
+Other platforms: install `libproj` via the platform package manager, or build without native PROJ (no Windows-specific install script is provided).
 
-If you only need same-CRS tiles or the built-in EPSG:4326 ↔ EPSG:3857 fast
-path, build without the default features:
+To omit `libproj` and keep same-CRS tiles plus the built-in EPSG:4326 <-> EPSG:3857 path:
 
 ```bash
 cargo build --no-default-features
@@ -35,12 +32,11 @@ cargo build --no-default-features
 
 ## Documentation site {#documentation}
 
-The OINK site under `website/` requires Go 1.27 or newer and Hugo Extended
-0.165.0 or newer. Hugo must report `extended` in its version string.
+Building `website/` requires Go >= 1.27 and Hugo Extended >= 0.165.0 (`hugo version` must include `extended`):
 
 ```bash
 go version
 hugo version
 ```
 
-The library itself does not depend on Hugo or Go.
+The Rust crate has no dependency on Go or Hugo.

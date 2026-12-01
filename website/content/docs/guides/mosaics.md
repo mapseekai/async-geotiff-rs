@@ -1,40 +1,30 @@
 ---
 title: Mosaics and STAC
-description: Render overlapping COG assets from MosaicJSON, STAC, or a custom source.
+description: Composite overlapping COG assets from MosaicJSON, STAC, or custom MosaicSource implementations with bounded concurrency and HTTP access policies.
 weight: 20
 ---
 
-The default-enabled `mosaic` Cargo feature adds `MosaicTiler` and the
-`MosaicSource` trait; applications that do not need mosaics can disable default
-features. Because that also disables `proj`, use
-`--no-default-features --features proj` when general CRS transformation is
-still required. The source maps a tile coordinate to assets; the tiler opens
-and warps those assets, reduces overlapping pixels, and renders the composite
-once.
+The default `mosaic` feature provides `MosaicTiler` and the `MosaicSource` trait. A `MosaicSource` maps a tile coordinate to an ordered list of COG assets; `MosaicTiler` opens and warps those assets, reduces overlapping pixels, and renders the composite once. To disable mosaics while keeping `proj`, build with `--no-default-features --features proj`.
 
 ## MosaicJSON {#mosaicjson}
 
-Run the embedded example or pass a MosaicJSON file:
+Run the bundled example or pass a local MosaicJSON file:
 
 ```bash
 cargo run --example mosaic_json
 cargo run --example mosaic_json -- /path/to/mosaic.json
 ```
 
-The parser accepts MosaicJSON 0.0.3. Its quadkey index is defined in
-`WebMercatorQuad`; using a MosaicJSON source with `WorldCRS84Quad` returns a
-query error.
+The parser accepts MosaicJSON 0.0.3. Because its quadkey index is defined in `WebMercatorQuad`, querying a MosaicJSON source in `WorldCRS84Quad` returns an error.
 
-Connect the example server to a file at startup:
+Serve a MosaicJSON file under `/mosaic/tiles/...` in the example server:
 
 ```bash
 ASYNC_GEOTIFF_MOSAIC=/path/to/mosaic.json \
   cargo run --release --example serve
 ```
 
-Tiles are then available under `/mosaic/tiles/...`.
-
-## Raster Style 3.0
+## Raster Style 3.0 mosaic configuration {#style}
 
 ```rust
 let style = TileStyle::from_json(r#"{
@@ -47,12 +37,9 @@ let style = TileStyle::from_json(r#"{
 let tile = mosaic.tile(coord, &style).await?;
 ```
 
-`before_channels` merges dependencies before evaluating expressions;
-`after_channels` evaluates each source first, then merges outputs. The example's
-dependency table is `[1,2,3]`, so rank_channel=1 compares source band 1;
-after_channels would compare the first output, source band 3. Ties preserve the
-first source's complete tuple. Mean/median use the same complete valid tuples
-for every channel and avoid intermediate overflow for extreme finite values.
+- `before_channels` merges deduplicated source dependencies before evaluating expressions; `after_channels` evaluates each source first and merges outputs. In the example above, the dependency table is `[1, 2, 3]`, so `rank_channel: 1` compares source band 1; with `after_channels`, it compares the first output (source band 3).
+- Ties keep the complete tuple from the earlier source. `mean` and `median` operate over complete valid tuples per channel and avoid intermediate overflow on extreme finite values.
+- Asset lists stay server-side in `MosaicSource`, never in JSON or Q3 styles. Source Alpha bands are unsupported and return a capability error. See the [styling guide](/docs/guides/styling/).
 
 Q3 example:
 
@@ -60,28 +47,25 @@ Q3 example:
 /mosaic/tiles/WebMercatorQuad/0/0/0.png?version=3.0&type=rgb&bidx=3&bidx=2&bidx=1&method=linear&rescale=0,3000&extensions=%5B%22https%3A%2F%2Fmapseekai.github.io%2Fraster-style%2Fextensions%2Fraster%2Fmosaic%2Fv1.0.0%2Fschema.json%22%5D&extension_fields=%7B%22raster%3Amosaic%22%3A%7B%22pixel_selection%22%3A%22mean%22%2C%22stage%22%3A%22after_channels%22%7D%7D
 ```
 
-In MapLibre, select mosaic under Source to configure stage and ranking.
-Asset locations remain server-bound; JSON/Q3 does not contain the asset list.
-Protocol mosaics require explicit configuration. Source Alpha bands remain
-unsupported and return a capability error. See the [styling guide](/docs/guides/styling/).
+In the MapLibre viewer, select **mosaic** under **Source** to adjust the merge stage and `rank_channel`.
 
-## Pixel selection {#selection}
+## Pixel selection and concurrency bounds {#selection}
 
 | Strategy | Behavior |
 | --- | --- |
-| `First` | First valid pixel wins; stops early after the tile is fully covered. |
-| `Highest` | Select the complete tuple with maximum rank_channel. |
-| `Lowest` | Select the complete tuple with minimum rank_channel. |
-| `Mean` | Streaming mean of valid samples; constant memory in asset count. |
-| `Median` | Median of valid samples; retains every contributing image until completion. |
+| `First` | First valid pixel wins; stops early once the tile is fully covered. |
+| `Highest` | Selects the complete tuple with the maximum `rank_channel`. |
+| `Lowest` | Selects the complete tuple with the minimum `rank_channel`. |
+| `Mean` | Streaming mean of valid samples; memory is constant in asset count. |
+| `Median` | Median of valid samples; retains all contributing images until completion (capped at 256 MiB and bounded by `WorkBudget`). |
 
-Both `bidx` and `rank_channel` are one-based; the latter is a position at the merge stage.
+Both `bidx` and `rank_channel` are 1-based; `rank_channel` indexes the channel position at the merge stage. Because `First` and extremum ties depend on asset order, return assets in deterministic order from `MosaicSource`.
 
-`MosaicConfig` defaults to 8 assets processed concurrently per chunk, an
-opened-reader capacity of 256 in each `MosaicTiler` reader pool, and a hard cap
-of 64 assets per requested tile. Exceeding the cap returns an error,
-never a truncated partial result. Configure all
-three limits through the builder:
+`MosaicConfig` defaults:
+
+- `chunk_size`: `8` (assets processed concurrently per chunk).
+- `reader_capacity`: `256` (maximum open readers retained per `MosaicTiler` pool).
+- `max_assets_per_tile`: `64` (hard cap per tile; exceeding it returns an error rather than a partial composite; `0` disables only the count cap).
 
 ```rust
 use async_geotiff::io::{BlockCache, BlockCacheConfig};
@@ -101,13 +85,11 @@ let mosaic = MosaicTiler::builder(source)
     .build();
 ```
 
-Keep the asset cap enabled for untrusted or low-zoom indexes to prevent fetch
-amplification. Choose deterministic source order for first and extremum ties.
-Median additionally limits retained inputs to 256 MiB and observes the shared work budget.
+Keep `max_assets_per_tile` enabled for untrusted or low-zoom indexes to prevent fetch amplification.
 
-## STAC demo {#stac}
+## STAC source {#stac}
 
-Enable `stac` and provide all three startup settings:
+Enable the `stac` feature and set all three startup environment variables (mutually exclusive with `ASYNC_GEOTIFF_MOSAIC`):
 
 ```bash
 ASYNC_GEOTIFF_STAC_URL=https://earth-search.aws.element84.com/v1 \
@@ -116,36 +98,22 @@ ASYNC_GEOTIFF_STAC_ASSET_KEY=visual \
   cargo run --release --example serve --features stac
 ```
 
-The API, collection, and asset key are fixed at process startup. HTTP query
-parameters cannot turn the demo into an arbitrary STAC or COG proxy.
+All three settings are fixed at startup so HTTP requests cannot turn the server into an arbitrary STAC or COG proxy. Open <http://127.0.0.1:8080/maplibre> after startup (the MapLibre viewer defaults to mosaic mode when STAC is configured).
 
-After startup, open <http://127.0.0.1:8080/maplibre>. When STAC is configured,
-the MapLibre viewer selects mosaic mode by default and lets you verify the
-configured collection without guessing a tile coordinate.
+STAC discovery limits and client configuration:
 
-For custom authentication, proxies or timeouts, pass a configured reqwest 0.11
-`ClientBuilder` to `StacSource::with_http_client_builder` before building it.
-The source retains those settings and enforces at most ten same-origin redirect
-hops. Cross-origin redirects are rejected before sending credentials, and
-transport errors omit full URLs. The deprecated `with_http_client` now fails
-before I/O because an already built client's redirect policy cannot be replaced.
-`StacSource::new` keeps its existing signature.
+- **Pagination and metadata caps:** Follows same-origin GET/POST pagination in server order with hard limits of **1 MiB** per response, **8 MiB** cumulative responses, **128 pages**, and **8 MiB** asset metadata. Exceeding any limit returns an error rather than partial results.
+- **Custom HTTP client:** For custom headers, proxies, or timeouts, pass an unbuilt `reqwest` 0.11 `ClientBuilder` to `StacSource::with_http_client_builder(api_url, builder, collections, asset_key)?`. `StacSource` keeps your settings, replaces the redirect policy with at most 10 same-origin hops (rejecting cross-origin redirects before sending credentials), and omits full URLs from transport errors. `StacSource::new` keeps its existing signature.
+- **Deprecated constructors:** `with_http_client` and `with_client` fail at discovery time because an already-built client's redirect policy cannot be replaced; move authentication headers and timeouts into a `ClientBuilder` and call `with_http_client_builder`.
 
-## HTTP asset policy {#http-policy}
+## HTTP asset access policy {#http-policy}
 
-The default policy allows public and private HTTP(S) assets but blocks
-loopback, link-local, and cloud-metadata destinations. Use
-`HttpAccessPolicy::strict()` for fully untrusted documents: it requires HTTPS
-and also blocks private address ranges. `permissive()` should be reserved for
-operator-controlled asset lists.
+| Policy | Allowed targets | Blocked targets |
+| --- | --- | --- |
+| Default | Public and private HTTP(S) hosts | Loopback, link-local, and cloud-metadata addresses |
+| `HttpAccessPolicy::strict()` | Public HTTPS hosts only | HTTP, private ranges, loopback, link-local, cloud-metadata |
+| `HttpAccessPolicy::permissive()` | Any HTTP(S) host (operator-controlled asset lists only) | None |
 
-The example server explicitly allows its own HTTP hostname so configured mosaics
-can read its `/data` assets. Other hosts use the default policy; there is no
-environment override. A service that accepts untrusted mosaic or STAC documents should
-construct `MosaicTiler` itself and pass `strict()` through the builder as shown
-above.
-
-Presigned query strings are redacted from mosaic errors and log messages.
-The access policy is a URL-resolution guard, not a complete outbound proxy
-sandbox. Applications still own client timeouts, redirect policy, egress
-firewalling, document-size limits, and any logging they add around the library.
+- The example server allows its own HTTP hostname to serve `/data` assets; all other hosts use the default policy (no environment override). Services accepting untrusted MosaicJSON or STAC inputs should construct `MosaicTiler` directly with `HttpAccessPolicy::strict()`.
+- Presigned query strings are redacted from mosaic errors and logs.
+- `HttpAccessPolicy` validates target addresses at URL resolution time; it does not replace outbound firewall rules, client timeouts, document-size limits, or application-level log redaction.

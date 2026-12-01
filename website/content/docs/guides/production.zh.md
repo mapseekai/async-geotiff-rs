@@ -1,42 +1,29 @@
 ---
 title: 生产运行
-description: 配置缓存、限制 CPU、保护远程资产并导出可观测性数据。
+description: 生产环境下配置共享缓存、CPU 并发边界、访问模式、可观测性与远程资产安全。
 weight: 30
 ---
 
-## 共享一个缓存 {#cache}
+说明在生产服务中运行 `async-geotiff` 时的内存预算、CPU 并发边界、存储访问调优、可观测性接入与远程访问安全边界。
 
-解码块缓存的默认预算是 512 MiB。拥有多个 reader 的服务可以克隆同一个
-`BlockCache` 句柄，分别传给各个 reader 和 mosaic，并为每个不同 COG 使用稳定的源 ID，
-避免缓存键冲突。
+## 共享缓存与内存边界 {#cache}
 
-这个预算只覆盖缓存中常驻的解码块，不等于进程总 RSS。飞行中的压缩字节、解码和
-重投影缓冲区、编码响应、reader 元数据与 mosaic reducer 状态会额外占用内存；其中
-`Median` 会保留全部参与图像直到归并完成。
+`BlockCache` 默认分配 **512 MiB** 用于驻留解码块。多 reader 服务应克隆同一个 `BlockCache` 句柄供所有单 COG reader 与镶嵌共用，并为每个逻辑 COG 分配稳定且唯一的 `source_id` 以防缓存键冲突。
 
-默认瓦片入口共享最多准入 64 个请求的 `RequestLimiter`，以及独立于解码缓存、
-用于活跃工作的 512 MiB `WorkBudget`，也可以注入自定义实例。这些计账上限不等于
-严格 RSS 上限；仍需限制单瓦片资产扇出和调用方保留的输出，并用有代表性的负载确定
-容器内存。默认值、内存竞争下的有界重试、取消和源快照说明见
-[运行限制与源一致性](/zh/docs/guides/runtime-limits/)。
+常驻缓存与在途工作内存分开计账：
 
-通过 `BlockCache::stats()` 可观察：
+- **常驻解码块（`BlockCache`）：** 由 `BlockCacheConfig::max_bytes` 限制（默认 512 MiB），不等于进程总 RSS。
+- **在途活跃工作（`WorkBudget`）：** 默认瓦片入口共享 **512 MiB** 的 `WorkBudget` 与 64 请求的 `RequestLimiter`（均支持外部注入），覆盖在途压缩字节、解码/重投影缓冲区与受管响应缓冲。
+- **单 COG 与镶嵌内存差异：** 单 COG 仅占用源读取窗口与目标瓦片缓冲；镶嵌额外占用 reader 池元数据与归并器状态，其中 `Median` 会保留全部参与图像直到归并完成（保留上限 256 MiB，同时受 `WorkBudget` 约束）。
+- **进程 RSS：** 调用方保留的已完成图像、分配器开销与 TLS/运行时状态不计入库内预算。请用代表性负载压测确定容器内存；默认值、有界重试、取消与源快照契约见[运行限制与源一致性](/zh/docs/guides/runtime-limits/)。
 
-- `hits` 与 `misses`
-- `decoded` 与 `fetched`
-- `entries`
-- `resident_bytes`
+定期轮询 `BlockCache::stats()`（`hits`、`misses`、`decoded`、`fetched`、`entries`、`resident_bytes`），计算命中率、fetch/decode 放大比与缓存压力（`resident_bytes / max_bytes`）。
 
-可进一步计算命中率、fetch/decode 放大比，以及常驻字节占配置预算的比例。
+## CPU 并发边界 {#cpu}
 
-## 限制 CPU 工作 {#cpu}
+解码、拼接、重投影、镶嵌归并、渲染与编码在 `CpuLimiter` 保护下的 `spawn_blocking` 中执行。默认值取主机可用并行度，并将 0 修正为 1 个 permit。
 
-解码、拼接、重投影、镶嵌归并、渲染与编码都是 CPU 密集型工作。它们通过受
-`CpuLimiter` 限制的 `spawn_blocking` 运行。非 mosaic `CogReader` 与 `Tiler` 接受
-调用方提供的 limiter；`MosaicTiler` 在资产与最终渲染之间共享一个内部 limiter，
-但不能接入非 mosaic limiter。默认值取主机可用并行度，并把 0 修正为至少一个 permit。
-
-`Tiler::new` 会复用其 reader 携带的 limiter：
+- **单 COG（`CogReader` 与 `Tiler`）：** 在非镶嵌 reader 与 tiler 之间共享调用方创建的 `CpuLimiter`。`Tiler::new` 自动继承其 reader 的限流器：
 
 ```rust
 use std::sync::Arc;
@@ -56,36 +43,24 @@ let reader = Arc::new(
 let tiler = Tiler::new(reader);
 ```
 
-示例服务的 CPU 计数方式取决于数据路径。命令行默认 COG 使用相互独立的 reader 解码
-与 tiler 渲染 limiter，两阶段可以重叠；延迟选择的本地数据集复用一个 `AppState`
-limiter，其大小取两项配置中的较大值；`MosaicTiler` 还拥有自己的共享 limiter。因此
-两个环境变量是组件调优项，不是通用的进程级 CPU 上限。需要单一上限时，应在库级别把
-同一个 `CpuLimiter` 注入所有支持注入的非 mosaic reader 与 tiler。
+- **镶嵌（`MosaicTiler`）：** 内部在资产读取与最终渲染之间共享一个独立的限流器，目前不提供注入外部 `CpuLimiter` 的 builder 接口。因此单 COG 与镶嵌混合流量无法共用同一个进程级数值型 CPU 上限，需在库外通过请求并发数做粗粒度背压。
+- **示例服务说明：** 命令行默认 COG 的解码与渲染各自使用独立限流器；懒加载本地数据集共享一个容量为 `max(ASYNC_GEOTIFF_MAX_DECODE_TASKS, ASYNC_GEOTIFF_MAX_TILE_TASKS)` 的 `AppState` 限流器；`MosaicTiler` 使用独立内部限流器。这两个环境变量属于组件级调优，不是全局 CPU 上限。
+- **调优原则：** 不要在缺乏测量数据时预先压低并发上限；先观察 P95 延迟与 CPU 争用，过小的限流值会给每次请求引入排队延迟。
 
-当前 `MosaicTiler` 拥有内部共享 limiter，但 builder 不支持注入非 mosaic 路径的
-limiter。因此，目前不支持对混合 mosaic 与单 COG 流量设置严格的数值型 CPU-job
-上限。库外请求并发限制只能提供粗粒度背压，并不等同于共享 permit 预算。
+## 访问模式调优 {#access-patterns}
 
-不要在没有测量时主动降低瓦片并发。过小的限制会给每次瓦片请求增加排队时间；应先
-观察 P95 延迟与 CPU 竞争。
+- 多数据集服务或大范围平移/缩放场景可将 `BlockCache` 调高至 1024 MiB。
+- 读取延迟敏感时优先使用 ZSTD 压缩 COG 而非 DEFLATE。
+- 示例服务默认预取一圈相邻块（`ASYNC_GEOTIFF_PREFETCH_RING=1`）；不希望增加额外对象存储 GET 时设为 `0`。
+- 面对不可信或低缩放级别索引时保持 `MosaicConfig::max_assets_per_tile` 有界。
 
-## 调整访问模式 {#access-patterns}
+## 可观测性 {#observability}
 
-- 多数据集服务或大范围平移/缩放场景可增加缓存容量。
-- 读取延迟敏感时优先使用 ZSTD 压缩 COG，而不是 DEFLATE。
-- 示例服务默认预取一圈原生块；不希望产生额外对象存储 GET 时，设置
-  `ASYNC_GEOTIFF_PREFETCH_RING=0`。
-- 对不可信索引保持 `MosaicConfig::max_assets_per_tile` 有界。
+- **链路追踪：** `Tiler::tile` 与 `CogReader::read_window` 发出 `tracing` span。需要 OTLP 导出时在宿主应用中挂载 `tracing-opentelemetry` layer（库不依赖 OpenTelemetry）。
+- **指标采集：** 在 HTTP 或应用边界统计请求量、延迟分位数、错误率与 `Ok(None)` 比例；另行轮询 `BlockCache::stats()`。
 
-## 导出 trace 与指标 {#observability}
+## 远程访问安全 {#security}
 
-`Tiler::tile` 和 `CogReader::read_window` 会发出 `tracing` span。需要 OTLP trace 时，
-在应用中连接 `tracing-opentelemetry` layer；库本身有意不依赖 OpenTelemetry。
-
-在 HTTP 或应用边界记录请求量、延迟、错误量以及 `Ok(None)` 比例；另行轮询缓存统计，
-观察内存与远程读取行为。
-
-## 保护远程访问 {#security}
-
-当 mosaic 或 STAC 文档不可信时使用严格的 `HttpAccessPolicy`。凭据应配置在
-`object_store` 实例上，而不是嵌入资产标识。应用边界也应避免记录原始预签名 URL。
+- 处理不可信 MosaicJSON 或 STAC 输入时，为 `MosaicTiler` 配置 `HttpAccessPolicy::strict()`。
+- 存储凭据配置在 `object_store` 实例上，不要写入资产标识。
+- 避免在库外的应用中间件日志中打印原始预签名 URL。

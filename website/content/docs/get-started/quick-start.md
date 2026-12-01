@@ -1,8 +1,10 @@
 ---
 title: Quick start
-description: Run the example server and request your first rendered tile.
+description: Start the example tile server and verify tile rendering against a remote or local COG.
 weight: 20
 ---
+
+Run the bundled Axum example server from a repository checkout to inspect remote or local COGs and verify tile responses.
 
 ## Clone and run {#run}
 
@@ -13,33 +15,29 @@ COG_URL='https://raw.githubusercontent.com/cogeotiff/rio-tiler/0b08b7f35a8b639ce
 cargo run --release --example serve -- "$COG_URL"
 ```
 
-The pinned 800 KiB `rio-tiler` fixture is a public, range-capable COG intended
-for tests and first-run verification. Replace it with your own COG after the
-smoke test. The server listens on `127.0.0.1:8080` by default and prints the
-available viewer and tile URLs when startup completes.
+The pinned 800 KiB `rio-tiler` fixture is a public, range-capable COG for first-run checks. The server binds to `127.0.0.1:8080` by default and logs viewer and tile URLs on startup.
 
-Open one of the included viewers:
+Open a built-in viewer (auto-centers on the dataset):
 
 - <http://127.0.0.1:8080/maplibre>
 - <http://127.0.0.1:8080/openlayers>
 - <http://127.0.0.1:8080/leaflet>
 
-The viewer automatically centers on the opened dataset and is the most reliable
-visual smoke test. You can also request the world tile directly:
+Request the `0/0/0` tile directly:
 
 ```bash
 curl --fail --output tile.png \
   'http://127.0.0.1:8080/tiles/WebMercatorQuad/0/0/0.png?version=3.0&type=gray&bidx=1'
 ```
 
-Success produces a PNG file that you can open in any image viewer. A valid tile
-coordinate outside the source extent returns HTTP 204 instead of a synthetic
-blank image; if that happens, use one of the included viewers to request an
-in-bounds tile at the dataset's calculated center and zoom.
+Expected behavior:
+
+- **In-bounds tile:** returns HTTP `200` and writes a PNG to `tile.png`.
+- **Out-of-bounds tile:** a valid coordinate outside the source extent returns HTTP `204 No Content` (no synthetic blank PNG). Use a viewer to inspect in-bounds tiles at the dataset's computed center and zoom.
 
 ## Browse local files {#local-files}
 
-Run the server without a URL to discover `data/*.tif` and `data/*.tiff` files:
+Omit the URL argument to serve all `data/*.tif` and `data/*.tiff` files with a dataset switcher in the viewers:
 
 ```bash
 mkdir -p data
@@ -47,16 +45,13 @@ cp /path/to/example.tif data/
 cargo run --release --example serve
 ```
 
-The viewers then display a dataset switcher.
-
 ## Optional formats {#formats}
 
-PNG is always available. Enable lossless WebP explicitly:
+PNG is always enabled. Compile with the `webp` feature to enable lossless WebP output:
 
 ```bash
 cargo run --release --features webp --example serve -- \
   https://example.com/cog.tif
 ```
 
-The `/formats` endpoint reports only the encoders compiled into the running
-binary.
+`GET /formats` lists only the encoders compiled into the running binary.

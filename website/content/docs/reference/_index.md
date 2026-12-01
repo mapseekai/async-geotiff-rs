@@ -1,6 +1,6 @@
 ---
 title: Reference
-description: Exact routes, parameters, features, defaults, and operational settings.
+description: HTTP routes, Q3 query parameters, Cargo features, runtime configuration, and release steps.
 weight: 40
 icon: fa-solid fa-table-list
 menus:
@@ -12,4 +12,4 @@ menus:
       icon: fa-solid fa-table-list
 ---
 
-Use this section when you need exact supported values and defaults.
+Exact routes, query parameters, Cargo features, default limits, and release procedures.

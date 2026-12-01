@@ -1,6 +1,6 @@
 ---
 title: Overview
-description: Understand what async-geotiff owns and how data moves through it.
+description: Supported formats, pipeline architecture, and scope boundaries of async-geotiff.
 weight: 10
 icon: fa-solid fa-circle-info
 menus:
@@ -12,4 +12,4 @@ menus:
       icon: fa-solid fa-circle-info
 ---
 
-Start here for the project model, architecture, and deliberate boundaries.
+Project capabilities, internal data flow, concurrency model, and scope boundaries.

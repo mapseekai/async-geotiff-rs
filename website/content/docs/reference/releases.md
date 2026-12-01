@@ -1,84 +1,56 @@
 ---
 title: Releases and crates.io
-description: Package contents, verification and publication of async-geotiff.
+description: Crate package contents, pre-release verification commands, publication steps, and 0.12 to 0.13 upgrade notes.
 weight: 40
 ---
 
-The package name is `async-geotiff`; Rust imports use `async_geotiff`.
-Version 0.13.0 prepares the first crates.io distribution. Older GitHub releases
-remain available as source archives. Making the GitHub repository public does
-not itself publish a crate; Cargo uploads a separate `.crate` archive.
+Packaging scope, verification commands, crates.io publication workflow, and upgrade notes for `async-geotiff` (Rust import name: `async_geotiff`).
 
 ## Package contents {#contents}
 
-`Cargo.toml` uses an explicit `include` list: library sources, examples and
-their HTML viewers, tests and small reproducible fixtures, the resampler
-benchmark, manifests, READMEs, changelog and the MIT license text.
-Tests and fixtures stay together because unit tests and examples embed fixture
-bytes. `website/`, scripts, agent instructions, local imagery and generated
-reports are not in the registry package.
+`Cargo.toml` defines an explicit `include` list for the `.crate` archive:
 
-`benches/resampler_bench.rs` measures six useful kernel cases and is retained.
-`scripts/run_load_audit.py` records bounded local latency and peak RSS; it is
-retained in Git, with output under ignored `target/load-audit/`. Historical
-reviews and machine-specific results are available in Git history through
-`7170204`, rather than in the current source tree. See the
-[workload guide](/docs/guides/local-workload/) for reproducible measurements.
+- **Included:** library sources (`src/`), examples and HTML viewers (`examples/`), integration tests and synthetic fixtures (`tests/`), resampler microbenchmark (`benches/resampler_bench.rs`), manifests, READMEs, `CHANGELOG.md`, and `LICENSE-MIT`. Tests and fixtures ship together because tests and examples embed fixture bytes.
+- **Excluded:** `website/`, `scripts/`, agent instructions, local imagery (`data/`), and generated outputs (`target/`).
 
-## Verify a version {#verify}
+## Pre-release verification {#verify}
 
-Update `Cargo.toml`, `Cargo.lock`, the changelog and both website languages.
-Run the five feature configurations documented in `AGENTS.md`, including
-all-target and documentation tests, plus the viewer and strict Hugo builds.
-Then inspect and compile the actual registry archive:
+Before tagging a release:
+
+1. Update `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md`, and both English and Chinese website pages.
+2. Run the five Cargo feature test configurations (including all-target and doc tests), viewer tests, and the strict Hugo production build.
+3. Inspect and dry-run the registry archive:
 
 ```sh
 cargo +stable package --list --locked
 cargo +stable publish --dry-run --locked
 ```
 
-The `.crate` file is generated under `target/package/`. For local review before
-committing, add `--allow-dirty`; omit it for the final publication. The
-docs.rs build disables default features to avoid requiring native PROJ while
-documenting mosaics, STAC and image encoders. Applications still get the
-normal default features.
+The `.crate` archive is written under `target/package/`. Add `--allow-dirty` only for local inspection before committing; omit it when publishing. `docs.rs` builds with default features disabled (avoiding native `libproj`) while documenting mosaics, STAC, and image encoders; downstream applications still receive the standard default features.
 
 ## Publish {#publish}
 
-After verification, commit the release and push the matching version tag:
+Commit the release changes and push the matching tag:
 
 ```sh
 git tag v0.13.0
 git push origin main v0.13.0
 ```
 
-The `Release` workflow validates the tag against `Cargo.toml`, installs native
-build dependencies, runs tests, verifies the archive and attaches it to a
-GitHub Release. A successful release workflow deploys the exact commit's
-documentation to Cloudflare Pages. Pushing a tag does not upload to crates.io.
-
-For the registry upload, use a crates.io account with a verified email and a
-token allowed to publish this crate:
+- **GitHub Release and docs:** The `Release` workflow verifies the tag against `Cargo.toml`, installs native dependencies, runs tests, builds the `.crate` archive, attaches it to a GitHub Release, and triggers Cloudflare Pages deployment of the exact commit's documentation. Pushing a tag alone does not upload to crates.io.
+- **crates.io upload (CLI):** Using a crates.io account with a verified email and a publish-scoped token:
 
 ```sh
 cargo login
 cargo +stable publish --locked
 ```
 
-Alternatively, configure the repository secret `CARGO_REGISTRY_TOKEN`, open
-the `Release` workflow in GitHub Actions, select the matching **version tag**,
-and enable `publish_to_crates_io`. The workflow repeats verification before
-uploading. Do not paste tokens into commands, logs or committed files.
+- **crates.io upload (GitHub Actions):** Set the repository secret `CARGO_REGISTRY_TOKEN`, dispatch the `Release` workflow on the matching version tag with `publish_to_crates_io` enabled. Never place tokens in commands, logs, or committed files.
 
-Published versions cannot be overwritten; verify the contents and version
-before uploading. See the [Cargo publishing guide](https://doc.rust-lang.org/cargo/reference/publishing.html).
+Published crate versions are immutable; verify archive contents and version numbers before uploading. See the [Cargo publishing guide](https://doc.rust-lang.org/cargo/reference/publishing.html).
 
-## Upgrade from 0.12 {#migration}
+## Upgrade from 0.12 to 0.13 {#migration}
 
-Raster Style remains SDK 0.4.0 / protocol 3.0/Q3. For custom STAC clients,
-replace the built-client `with_http_client` constructor with
-`with_http_client_builder`, passing a configured reqwest 0.11 `ClientBuilder`.
-The old constructor returns an error. See [mosaics](/docs/guides/mosaics/) for
-the authentication and redirect contract. The release also fixes independent
-mask grids, polar coverage, Alpha point queries, exact-grid CubicSpline,
-extreme finite resampling, histogram counts and server configuration propagation.
+- **Raster Style:** Remains `raster-style = "=0.4.0"` (protocol 3.0 / Q3).
+- **STAC custom HTTP clients:** Replace `StacSource::with_http_client` (now returns an error) with `StacSource::with_http_client_builder`, passing an unbuilt `reqwest` 0.11 `ClientBuilder`. See [mosaics](/docs/guides/mosaics/) for redirect and header rules.
+- **Fixes included in 0.13.0:** Independent mask tile grids, polar geographic bounds, Alpha point queries, exact-grid `cubic_spline` resampling, extreme finite `f64` resampling, `Histogram::quantile` overflow handling, and example-server timeout/admission propagation.

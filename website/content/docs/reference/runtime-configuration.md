@@ -1,61 +1,34 @@
 ---
 title: Example server configuration
-description: Environment variables accepted by the included Axum server.
+description: Environment variables and runtime behavior of the bundled Axum server (examples/serve.rs).
 weight: 30
 ---
 
-These variables configure `cargo run --example serve`. They are example-server
-contracts, not global library configuration.
+Environment variables accepted by `cargo run --example serve`. These settings apply only to the example server, not to the library crate. Invalid numeric values fail at startup instead of being silently clamped.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `ASYNC_GEOTIFF_BIND` | `127.0.0.1:8080` | Socket address for the HTTP server. |
-| `ASYNC_GEOTIFF_BLOCK_CACHE_MB` | `512` | Shared decoded-block cache capacity in MiB; must be positive. |
-| `ASYNC_GEOTIFF_MAX_DECODE_TASKS` | available parallelism | Maximum concurrent decode/stitch CPU jobs; must be positive. |
-| `ASYNC_GEOTIFF_MAX_TILE_TASKS` | available parallelism | Maximum concurrent tile warp/render CPU jobs; must be positive. |
-| `ASYNC_GEOTIFF_MAX_IN_FLIGHT_REQUESTS` | `64` | Shared tile request admission limit; must be positive. |
-| `ASYNC_GEOTIFF_REQUEST_TIMEOUT_MS` | `30000` | Tile request timeout, including dataset lookup/opening; must be positive. |
-| `ASYNC_GEOTIFF_PREFETCH_RING` | `1` | Native-block rings prefetched for default/local single-COG readers; `0` disables it. |
+| `ASYNC_GEOTIFF_BIND` | `127.0.0.1:8080` | HTTP bind socket address. |
+| `ASYNC_GEOTIFF_BLOCK_CACHE_MB` | `512` | Shared decoded-block cache capacity in MiB (positive integer). |
+| `ASYNC_GEOTIFF_MAX_DECODE_TASKS` | available parallelism | Max concurrent decode/stitch CPU tasks (positive integer). |
+| `ASYNC_GEOTIFF_MAX_TILE_TASKS` | available parallelism | Max concurrent tile warp/render CPU tasks (positive integer). |
+| `ASYNC_GEOTIFF_MAX_IN_FLIGHT_REQUESTS` | `64` | Shared tile request admission cap (positive integer). |
+| `ASYNC_GEOTIFF_REQUEST_TIMEOUT_MS` | `30000` | Tile request timeout in ms, including dataset lookup/open (positive integer). |
+| `ASYNC_GEOTIFF_PREFETCH_RING` | `1` | Native-block rings prefetched for single-COG readers (`0` disables). |
 | `ASYNC_GEOTIFF_SLOW_TILE_MS` | unset | Emit a slow-tile warning above this positive millisecond threshold. |
 | `ASYNC_GEOTIFF_MOSAIC` | unset | Path to a MosaicJSON file loaded at startup. |
-| `ASYNC_GEOTIFF_STAC_URL` | unset | Fixed STAC API URL; requires the `stac` feature and the next two variables. |
+| `ASYNC_GEOTIFF_STAC_URL` | unset | Fixed STAC API URL (requires `stac` feature and the next two variables). |
 | `ASYNC_GEOTIFF_STAC_COLLECTION` | unset | Fixed STAC collection ID. |
 | `ASYNC_GEOTIFF_STAC_ASSET_KEY` | unset | Fixed STAC COG asset key. |
-| `ASYNC_GEOTIFF_TOKIO_CONSOLE` | off | Enable Tokio Console with `1`, `true`, `yes`, or `on` when compiled with `tokio-console`. |
-| `RUST_LOG` | `async_geotiff=debug,warn` | Standard tracing filter for the example server. |
+| `ASYNC_GEOTIFF_TOKIO_CONSOLE` | off | Enable Tokio Console with `1`, `true`, `yes`, or `on` (`tokio-console` feature). |
+| `RUST_LOG` | `async_geotiff=debug,warn` | Tracing filter for the example server. |
 
-`ASYNC_GEOTIFF_MOSAIC` and the STAC configuration are mutually exclusive. All
-three STAC variables must be supplied together.
+## Behavior notes {#behavior}
 
-The decode-task and tile-task values tune single-COG work, but are not a single
-process-wide CPU cap. The command-line default COG uses separate limiters;
-lazily selected local datasets share one limiter sized to the larger value;
-mosaics own their own limiter. The example server does not expose environment
-variables for `MosaicConfig` fields such as `max_assets_per_tile`.
-
-The request admission limit and timeout apply to the command-line default COG,
-lazy `?dataset=` selections, MosaicJSON and STAC tiles. These paths share the
-configured library admission limiter, including when running CPU work outlives
-a cancelled HTTP request. Increasing the HTTP settings also increases the
-effective library settings; no additional fixed 64-request admission cap or
-30-second total request deadline is retained. Transport connection/read
-timeouts remain independent. Excess requests return 503 and expired requests return 504.
-Once the request deadline is reached, it takes precedence over a ready response
-or transport error, including during the initial lazy dataset open. Transport
-errors observed before that deadline keep their existing status.
-
-Deadline, cancellation and overload classifications are preserved through
-mosaic asset opening and wrapped TIFF errors: they return 504, 408 and 503
-respectively, while ordinary HTTP asset errors still use redacted diagnostics.
-
-Prefetch tuning applies to both single-COG entrypoints. Mosaic asset readers
-keep their existing prefetch default of zero; the server does not expose a
-Mosaic prefetch setting.
-
-HTTP mosaic asset errors omit URL userinfo, query strings and fragments from
-their diagnostic labels. Store-backed object keys retain their existing key
-semantics. Keep source credentials in server-side configuration; tile callers
-do not need the original asset URL.
+- **Mosaic vs. STAC:** `ASYNC_GEOTIFF_MOSAIC` and the three `ASYNC_GEOTIFF_STAC_*` variables are mutually exclusive; all three STAC variables must be set together. `MosaicConfig` fields (such as `max_assets_per_tile`) are not exposed as environment variables.
+- **CPU limiters:** `ASYNC_GEOTIFF_MAX_DECODE_TASKS` and `ASYNC_GEOTIFF_MAX_TILE_TASKS` are component-level tuning controls, not a single process-wide cap. The CLI default COG uses separate decode and tile limiters; lazy `?dataset=` readers share one limiter sized to the larger value; `MosaicTiler` uses its own internal limiter.
+- **Admission, timeouts, and status codes:** `ASYNC_GEOTIFF_MAX_IN_FLIGHT_REQUESTS` and `ASYNC_GEOTIFF_REQUEST_TIMEOUT_MS` apply across default COG, lazy `?dataset=`, MosaicJSON, and STAC routes (replacing the library 64-request / 30 s defaults). Overload, cancellation, and deadline errors map to `503`, `408`, and `504` respectively, including through mosaic opens and wrapped TIFF errors. See [runtime limits](/docs/guides/runtime-limits/) for deadline precedence and cooperative cancellation details.
+- **Prefetch and redaction:** `ASYNC_GEOTIFF_PREFETCH_RING` applies only to single-COG readers (mosaic asset readers keep zero prefetch). HTTP mosaic error labels strip URL userinfo, query strings, and fragments; object-store keys retain their original semantics.
 
 ## Example {#example}
 
@@ -69,6 +42,3 @@ ASYNC_GEOTIFF_SLOW_TILE_MS=500 \
 RUST_LOG=async_geotiff=info \
   cargo run --release --example serve -- https://example.com/cog.tif
 ```
-
-Invalid numeric values fail at process startup instead of being silently
-clamped.

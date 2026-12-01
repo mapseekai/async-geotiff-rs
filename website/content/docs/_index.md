@@ -1,6 +1,6 @@
 ---
 title: Documentation
-description: Learn the architecture, run the examples, integrate the library, and look up exact behavior.
+description: Architecture, setup, operational guides, and exact API and configuration reference for async-geotiff.
 type: docs
 icon: fa-solid fa-book
 sidebar_root_for: self
@@ -14,10 +14,10 @@ cascade:
   footer_style: slim
 ---
 
-Choose the path that matches what you need:
+Documentation for `async-geotiff` 0.13, organized by task:
 
-- [Overview](overview/) explains the project and its boundaries.
-- [Get started](get-started/) takes you from prerequisites to a rendered tile.
-- [Guides](guides/) cover styling, mosaics, and production operation.
-- [Reference](reference/) records exact HTTP parameters, features, and configuration.
+- [Overview](overview/) covers capabilities, architecture, and scope boundaries.
+- [Get started](get-started/) covers build prerequisites, the example server, and library integration.
+- [Guides](guides/) cover styling, mosaics, runtime limits, production tuning, and local benchmarks.
+- [Reference](reference/) lists HTTP routes, Q3 parameters, Cargo features, environment variables, and release steps.
 {.cards}

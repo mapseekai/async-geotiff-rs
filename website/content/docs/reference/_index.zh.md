@@ -1,6 +1,6 @@
 ---
 title: 参考手册
-description: 准确记录路由、参数、features、默认值和运行配置。
+description: HTTP 路由、Q3 查询参数、Cargo features、运行时配置与发布流程。
 weight: 40
 icon: fa-solid fa-table-list
 menus:
@@ -12,4 +12,4 @@ menus:
       icon: fa-solid fa-table-list
 ---
 
-需要查询确切支持值和默认行为时，请使用本节。
+记录确切的 HTTP 路由、查询参数、Cargo feature、默认配置与发布流程。

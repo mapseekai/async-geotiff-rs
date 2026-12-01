@@ -1,10 +1,12 @@
 ---
 title: Library usage
-description: Open a COG and render a tile directly from Rust.
+description: Open a COG, render tiles, run point queries, share block caches, and use low-level sampling APIs from Rust.
 weight: 30
 ---
 
-Add the crates.io dependency to your application:
+Integrate `async-geotiff` directly in Rust applications without the example HTTP server. This page covers dependency setup, tile rendering, point queries, shared caching, and low-level resampling and histogram APIs.
+
+## Add the dependency {#setup}
 
 ```bash
 cargo new async-geotiff-demo
@@ -17,11 +19,7 @@ async-geotiff = "0.13.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-To avoid the system `libproj` dependency while retaining the mosaic APIs used
-by the example server, set `default-features = false, features = ["mosaic"]` on
-the dependency. General CRS transformations will then be unavailable.
-For local development, replace the version with
-`path = "../async-geotiff-rs"`, adjusting the path to your checkout.
+To omit system `libproj` while keeping mosaic APIs, set `default-features = false, features = ["mosaic"]` (general CRS transforms are then disabled). For a local checkout, replace `version` with `path = "../async-geotiff-rs"`.
 
 ## Render one tile {#render-one-tile}
 
@@ -43,7 +41,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await?,
     );
     let tiler = Tiler::new(reader);
-    let style = TileStyle::from_raster_query("version=3.0&type=pseudocolor&bidx=1&colormap_name=viridis&method=linear&rescale=0,3000")?;
+    let style = TileStyle::from_raster_query(
+        "version=3.0&type=pseudocolor&bidx=1&colormap_name=viridis&method=linear&rescale=0,3000",
+    )?;
     let coord = TileCoord {
         tms: TileMatrixSet::WebMercatorQuad,
         z: 0,
@@ -60,40 +60,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`TileStyle::from_raster_query` accepts the same query string used by the example HTTP
-server, without the leading `?`. Save the example as `src/main.rs`, then run
-`cargo run`. The pinned URL is a small, range-capable test COG; replace it
-after verifying the integration.
+`TileStyle::from_raster_query` takes the same Q3 query string used by the example HTTP server (without a leading `?`).
+
+For unstyled raster access:
+
+- `CogReader::read_window` returns an owned `ImageData`.
+- `Tiler::warp_tile` returns `Option<ImageData>` (`None` when the read window is empty or the tile falls outside the projection domain; a `Some(ImageData)` may still have an all-invalid mask). Callers can move the pixels and mask directly into downstream processing.
 
 ## Point queries and geographic bounds {#point-and-bounds}
 
-`CogReader::point(x, y, &coord_crs, bidx)` returns a nearest-pixel value without
-rendering. Coordinates use `coord_crs`; a point outside the image returns `None`.
-Band indices are one-based and refer to the bands returned by `read_window`.
-An empty selection returns all of those bands in their existing order.
-
-When no independent TIFF mask is present, the first Alpha sample is promoted
-to the validity mask and removed from the returned bands. Thus ordinary RGBA
-data exposes RGB to point queries. With an independent mask, the reader keeps
-its native bands and uses that mask instead. A masked pixel returns
-`Some(PointValue { valid: false, .. })`, rather than a band-selection error.
-Raster Style's separate restriction on Alpha sources still applies to rendering.
-
-`wgs84_bounds()` gives the geographic envelope used for dataset statistics.
-When a projected footprint contains a pole, the envelope includes that pole
-and spans `[-180, 180]` longitude. An envelope can include space outside the
-actual image; query pixels or use their validity mask to determine coverage.
-
-The low-level `io::stats::Histogram::quantile` API accepts public `u64` bin counts and
-accumulates them without `u64` overflow, including directly constructed
-histograms. The 100th percentile is the upper edge of the last nonempty bin,
-excluding trailing empty bins even when their preceding counts are very large.
-These embedded histograms are not the statistics used by Raster Style.
+- **`CogReader::point(x, y, &coord_crs, bidx)`** samples the nearest pixel in `coord_crs` without rendering and returns `None` outside the image. Band indices are 1-based and match `read_window` output; an empty selection returns all output bands in order.
+- **Alpha and mask handling:** Without an independent TIFF mask, the first Alpha sample is promoted to the validity mask and removed from returned bands (so RGBA COGs expose RGB to point queries). With an independent mask, native bands are preserved and that mask is used. Masked pixels return `Some(PointValue { valid: false, .. })` instead of a band-selection error. Raster Style's separate restriction on Alpha sources still applies during rendering.
+- **`wgs84_bounds()`** returns the geographic envelope used for dataset metadata. When a projected footprint covers a pole, the envelope includes that pole and spans `[-180, 180]` longitude. Because an envelope can extend beyond valid pixels, check pixel values or masks for exact coverage.
 
 ## Share memory and CPU budgets {#shared-budgets}
 
-For multiple COGs, create one block cache and give every reader a stable,
-distinct source ID:
+When opening multiple COGs, share one `BlockCache` and assign each reader a stable, unique `source_id`:
 
 ```rust
 use async_geotiff::io::{BlockCache, BlockCacheConfig, CogReader};
@@ -113,27 +95,10 @@ let second = CogReader::builder()
     .await?;
 ```
 
-A call to `CogReader::read_window` returns an owned `ImageData`.
-`Tiler::warp_tile` returns `Option<ImageData>`. It returns `None` when the read
-window is empty or the tile falls outside the projection's valid domain. A valid
-window can yield an image whose mask marks every pixel invalid.
-You can move the pixels and mask directly into the next processing stage.
+Readers sharing a `BlockCache` share its default **512 MiB** resident decoded-block budget. Reuse a `source_id` only for the same logical COG because `source_id` is part of the cache key.
 
-Readers with the same cache share its default 512 MiB budget for resident
-decoded blocks. Reuse a source ID only for the same logical COG because the ID
-is part of the cache key.
+## Low-level sampling, cache, and histogram APIs {#sample-band}
 
-When calling `BlockCache::try_get_with` directly, inspect the returned
-`Arc<AgError>` with `as_ref()`. Concurrent callers waiting on the same
-initializer receive the same error, including its source if present. A failed
-initializer leaves the key available for retry.
-
-## Sample a raster band {#sample-band}
-
-For the low-level kernels under `async_geotiff::warp::resampler`, construct
-`BandView::try_new(values.view(), mask.view())?` once per band. It returns
-`AgError::Warp` if the values and mask have different row or column counts.
-Pass `&band` to `Resampling::sample_masked`, `sample_average`,
-`sample_average_polygon`, or `sample_mode`. For values without a mask, use
-`BandView::unmasked(values.view())` or call `Resampling::sample` directly for
-point sampling.
+- **Resampling kernels (`async_geotiff::warp::resampler`):** Build `BandView::try_new(values.view(), mask.view())?` once per band (returns `AgError::Warp` on shape mismatch) and pass `&band` to `Resampling::sample_masked`, `sample_average`, `sample_average_polygon`, or `sample_mode`. Without a mask, use `BandView::unmasked(values.view())` or call `Resampling::sample` directly.
+- **Direct cache access (`BlockCache::try_get_with`):** Inspect the returned `Arc<AgError>` with `as_ref()`. Concurrent waiters on the same key receive the same error (including its underlying source if present), and a failed initializer leaves the key available for retry.
+- **Embedded histograms (`io::stats::Histogram::quantile`):** Accepts `u64` bin counts (including directly constructed histograms) and accumulates without `u64` overflow. The 100th percentile returns the upper edge of the last nonempty bin, excluding trailing empty bins even when preceding counts are large. Embedded histograms are separate from Raster Style statistics.

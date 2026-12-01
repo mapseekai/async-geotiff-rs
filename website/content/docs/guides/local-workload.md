@@ -1,66 +1,55 @@
 ---
 title: Local workload and benchmarks
-description: Reproduce bounded latency and peak RSS measurements without external services.
+description: Run bounded local latency, cancellation, memory-admission, RSS, and resampler benchmarks without external services.
 weight: 50
 ---
 
-Run these tools from the Git checkout on macOS or Linux. They are development
-tools and do not run when an application depends on this crate.
+Development-only scripts and benchmarks for measuring bounded latency, cancellation, early memory rejection, and peak RSS locally on macOS or Linux without external credentials or datasets. These tools are not invoked when downstream applications depend on the crate.
 
-Build the optimized binary separately from measurement:
+## How to run {#run}
+
+Build the release binary separately so compiler memory is excluded from RSS measurement:
 
 ```sh
 cargo build --release --locked --example load_audit --features mosaic
 python3 scripts/run_load_audit.py --samples 32 --concurrency 4 --output target/load-audit/results.json
 ```
 
-Repeat with concurrency 1 or 8 and a different output filename. The wrapper
-rejects more than 128 samples or concurrency above 16 and kills a run after
-120 seconds. All network traffic goes to an ephemeral loopback server in the
-workload process. No credentials or public datasets are required.
-The driver calls the library tile APIs directly; the HTTP server supplies TIFF
-bytes. This is not an end-to-end load test of the example server's tile routes.
+- Uses Python's standard library only; default output path is `target/load-audit/results.json` (git-ignored).
+- Re-run with `--concurrency 1` or `8` and a distinct `--output` path to compare concurrency levels.
+- Guardrails: accepts 4–128 samples and concurrency 1–16; kills the child process after **120 s**.
+- All HTTP traffic hits an ephemeral loopback server inside the workload process. The driver invokes library tile APIs directly (not the example server's Axum routes).
 
-The 64×64 synthetic Deflate TIFF has a 32×32 overview, three bands, four base
-blocks and a nodata corner. The server adds 2 ms to each GET. Cold samples
-include reader/client creation and metadata; warm samples use an already
-rendered tile's reader and decoded blocks. Mosaic samples use three separately
-identified URLs with identical fixture pixels and the Mean reducer. Outputs
-are 64×64 PNGs. Samples run in bounded batches; throughput includes batch
-barriers and is not an open-loop arrival-rate test.
+## Workload and metrics {#workload}
 
-Each latency table reports nearest-rank P50/P95/P99. With 32 samples, P99 is
-the maximum sample; do not interpret it as a stable production tail estimate.
-The JSON includes cache counters before/after, individual cold cache snapshots,
-GET counts, prepared response bytes, maximum active server handlers, and the
-global work-budget estimate (its peak is cumulative across scenarios). “Response bytes” means payloads prepared by the
-server, not bytes proven delivered to a cancelled client.
+- **Synthetic fixture:** 64 × 64 Deflate TIFF with a 32 × 32 overview, 3 bands, 4 base blocks, and a NoData corner. The loopback server adds **2 ms** per GET. Outputs are 64 × 64 PNGs.
+- **Scenarios:**
+  - **Cold:** includes reader/client creation and metadata reads.
+  - **Warm:** reuses an existing reader and cached decoded blocks.
+  - **Mosaic:** 3 separately identified URLs serving identical fixture pixels with the `Mean` reducer.
+- **Recorded metrics:**
+  - Nearest-rank P50/P95/P99 latency (with 32 samples, P99 equals the maximum sample and is not a stable production tail estimate).
+  - Cache counters before/after, per-cold cache snapshots, GET counts, prepared response bytes (server-side payloads prepared, not bytes proven delivered to a cancelled client), max active server handlers, and cumulative global `WorkBudget` peak across scenarios.
+  - Metadata: UTC timestamp, OS/arch, logical CPUs, Rust version, Git commit/dirty state, binary and fixture SHA256, build profile, child user/system CPU time, and whole-run peak RSS via `wait4` `ru_maxrss` (bytes on macOS; KiB converted to bytes on Linux).
 
-Cancellation cases use a 100 ms server delay. One case aborts task futures;
-others use an explicit cancellation handle (20 ms) or a deadline (10 ms).
-The latter launch eight requests against an admission limit of two and record
-all rejection/termination outcomes. Single-source readers are opened first so
-these cases exercise in-flight tile reads. Cold mosaic cases additionally
-cover client/metadata setup. Counters are sampled at return and after a 250 ms
-settling period; admitted-request permits and work-budget bytes are recorded.
-Remote server handlers may finish after client cancellation. These counters
-do not measure every background TLS initialization job or prove OS thread
-preemption of a running decoder.
+## Cancellation and memory-admission cases {#cases}
 
-A memory-admission case submits eight 1024×1024 renders to a 64 KiB work budget.
-It requires eight resource-limit errors, no pixel GETs, and zero retained work
-bytes afterward. This checks early rejection, not peak memory under a full budget.
+- **Cancellation (100 ms server delay):**
+  - Covers future abort, explicit `RequestCancellation` (**20 ms**), and deadline expiration (**10 ms**).
+  - Explicit cancel and deadline cases launch **8 requests** against an admission limit of **2** and record all rejection and termination outcomes.
+  - Single-source readers open beforehand to isolate in-flight tile reads; cold mosaic cases also cover client/metadata setup.
+  - Counters (admitted permits and work-budget bytes) are sampled at return and after a **250 ms** settling window. Remote server handlers may still finish after client cancellation.
+- **Memory admission:**
+  - Submits **8** 1024 × 1024 renders against a **64 KiB** work budget.
+  - Asserts 8 `ResourceLimit` errors, 0 pixel GETs, and 0 retained work bytes afterward.
 
-The wrapper records UTC time, OS/architecture, logical CPU count, Rust version,
-commit and dirty status, executable SHA256, fixture SHA256, build-profile label,
-and child user/system CPU time. Peak RSS is the workload process's `wait4`
-`ru_maxrss` (bytes on macOS; KiB converted on Linux); compiler memory is excluded.
-It is a whole-run peak, not a per-scenario value or a process-tree total.
+## Measurement limitations {#limitations}
 
-These are bounded synthetic measurements on one machine. They do not establish
-production capacity, an adversarial codec memory bound, or behavior under an
-unbounded request stream. Fixture regeneration uses Python's standard library;
-Deflate bytes also depend on the installed zlib implementation.
+- Bounded batches include batch barriers and do not model open-loop arrival rates.
+- Whole-run `ru_maxrss` is a process peak across all scenarios, not a per-scenario peak or process-tree total.
+- Cancellation counters do not track every background TLS initialization job or prove OS thread preemption of a running decoder.
+- The 64 KiB memory case checks early rejection, not peak memory under a full budget.
+- Single-machine synthetic runs do not establish production capacity, adversarial codec memory bounds, or behavior under unbounded request streams. Regenerated Deflate fixture bytes also depend on the system `zlib` implementation.
 
 ## Resampler microbenchmark {#resampler}
 
@@ -68,7 +57,4 @@ Deflate bytes also depend on the installed zlib implementation.
 cargo bench --locked --bench resampler_bench
 ```
 
-The six cases compare contiguous and strided bilinear sampling, each with and
-without a mask, plus masked and unmasked Average downsampling. This measures
-kernel cost, not HTTP latency or cross-CRS pipeline throughput. Criterion is
-a development dependency and is not a dependency of library consumers.
+Compares 6 kernel cases: contiguous and strided bilinear sampling (masked and unmasked), plus masked and unmasked average downsampling. Measures kernel cost only (not HTTP latency or cross-CRS pipeline throughput). `criterion` is a dev-dependency only.

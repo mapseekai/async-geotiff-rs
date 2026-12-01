@@ -1,6 +1,6 @@
 ---
 title: 项目概览
-description: 了解 async-geotiff 的职责边界以及数据如何在系统中流动。
+description: async-geotiff 的支持范围、处理管线架构与职责边界。
 weight: 10
 icon: fa-solid fa-circle-info
 menus:
@@ -12,4 +12,4 @@ menus:
       icon: fa-solid fa-circle-info
 ---
 
-从这里开始了解项目定位、架构与有意保留的边界。
+介绍 `async-geotiff` 的能力范围、内部数据流、并发模型与职责边界。

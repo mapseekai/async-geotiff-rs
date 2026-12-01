@@ -1,6 +1,6 @@
 ---
 title: 使用指南
-description: 应用样式、组合镶嵌，并在生产环境中运行 async-geotiff。
+description: 样式配置、镶嵌合成、运行时限制、生产调优与本地负载测量。
 weight: 30
 icon: fa-solid fa-compass
 menus:
@@ -12,4 +12,4 @@ menus:
       icon: fa-solid fa-compass
 ---
 
-围绕应用最常组合的能力提供任务导向指南。
+涵盖 Raster Style 3.0 样式、多资产镶嵌、资源上限、生产调优与本地基准测量。

@@ -1,6 +1,6 @@
 ---
 title: Get started
-description: Install dependencies, run the example server, and render a tile through the library.
+description: Build prerequisites, running the example server, and calling the Rust API.
 weight: 20
 icon: fa-solid fa-rocket
 menus:
@@ -12,4 +12,4 @@ menus:
       icon: fa-solid fa-rocket
 ---
 
-Follow the shortest path from a fresh checkout to a visible map tile.
+Prerequisites, local example server setup, and library integration for `async-geotiff`.

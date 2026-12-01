@@ -1,48 +1,29 @@
 ---
 title: Production operation
-description: Size caches, bound CPU work, secure remote assets, and export observability.
+description: Configure shared caches, CPU limits, access patterns, observability, and remote-access security for production services.
 weight: 30
 ---
 
-## Share one cache {#cache}
+Operational guidelines for running `async-geotiff` in production services: memory budgets, CPU concurrency boundaries, storage access tuning, observability, and remote asset security.
 
-The default decoded-block cache budget is 512 MiB. A server with many readers
-can pass clones of one `BlockCache` to its readers and mosaics. Give
-each distinct COG a stable source ID so cache entries cannot collide.
+## Shared cache and memory boundaries {#cache}
 
-This budget covers resident decoded blocks in the cache, not total process
-RSS. In-flight compressed bytes, decode and warp buffers, encoded responses,
-reader metadata, and mosaic reducer state are additional memory. In particular,
-`Median` retains every contributing image until reduction completes.
+`BlockCache` defaults to **512 MiB** for resident decoded blocks. Share one cloned `BlockCache` across readers and mosaics, and assign each distinct COG a stable, unique `source_id` so cache keys never collide.
 
-Default tile entrypoints share a `RequestLimiter` admitting 64 requests and a
-512 MiB `WorkBudget` for active work, separate from decoded-cache residency.
-Custom limiters and budgets can be injected. These accounting limits are not
-a hard RSS ceiling: keep per-tile asset fan-out and retained output buffers
-bounded, and size containers using representative load tests. See
-[runtime limits and source consistency](/docs/guides/runtime-limits/) for defaults,
-bounded memory-pressure retries, cancellation and pinned source snapshots.
+Memory boundaries differ between resident cache and active work:
 
-Use `BlockCache::stats()` to observe:
+- **Resident decoded blocks (`BlockCache`):** Bounded by `BlockCacheConfig::max_bytes` (default 512 MiB). Does not cover total process RSS.
+- **Active in-flight work (`WorkBudget`):** Default tile entrypoints share a **512 MiB** `WorkBudget` and a 64-request `RequestLimiter` (both injectable). Covers in-flight compressed bytes, decode/warp buffers, and managed response buffers.
+- **Single-COG vs. Mosaic memory:** Single-COG tiles allocate only the source window and output tile. Mosaics add reader pool metadata and reducer state; `Median` retains every contributing warped image until reduction finishes (capped at 256 MiB and bounded by `WorkBudget`).
+- **Process RSS:** Completed caller-owned images, allocator overhead, and TLS/runtime state sit outside library budgets. Size containers with representative load tests; see [runtime limits and source consistency](/docs/guides/runtime-limits/) for defaults, bounded retries, cancellation, and snapshots.
 
-- `hits` and `misses`
-- `decoded` and `fetched`
-- `entries`
-- `resident_bytes`
+Poll `BlockCache::stats()` for `hits`, `misses`, `decoded`, `fetched`, `entries`, and `resident_bytes` to track hit ratio, fetch-to-decode amplification, and cache pressure (`resident_bytes / max_bytes`).
 
-Useful derived signals include hit ratio, fetched-to-decoded amplification,
-and resident bytes divided by the configured budget.
+## CPU concurrency boundaries {#cpu}
 
-## Bound CPU work {#cpu}
+Decode, stitch, warp, mosaic reduction, render, and encode run in `spawn_blocking` behind `CpuLimiter`. Defaults match host parallelism and clamp zero to one permit.
 
-Decode, stitch, warp, mosaic reduction, render, and encode are CPU-heavy.
-They run in `spawn_blocking` behind `CpuLimiter`. Non-mosaic `CogReader` and
-`Tiler` instances accept a caller-owned limiter. `MosaicTiler` shares one
-internal limiter across its assets and final render, but does not accept the
-non-mosaic limiter. Defaults follow the host's available parallelism and clamp
-zero to one permit.
-
-`Tiler::new` reuses the limiter carried by its reader:
+- **Single-COG (`CogReader` and `Tiler`):** Share one caller-owned `CpuLimiter` across non-mosaic readers and tilers. `Tiler::new` inherits its reader's limiter:
 
 ```rust
 use std::sync::Arc;
@@ -62,44 +43,24 @@ let reader = Arc::new(
 let tiler = Tiler::new(reader);
 ```
 
-The example server's CPU accounting depends on the path. A command-line default
-COG uses separate reader-decode and tiler-render limiters, so those phases can
-overlap. Lazily selected local datasets reuse one `AppState` limiter sized to
-the larger configured value. `MosaicTiler` owns another shared limiter. Treat
-the two environment values as component tuning, not as a universal
-process-wide CPU cap. For non-mosaic readers and tilers, wire one
-library-level `CpuLimiter` through every component that supports injection.
+- **Mosaic (`MosaicTiler`):** Shares one internal limiter across its asset reads and final render, and currently has no builder hook to join an external `CpuLimiter`. A single process-wide numeric CPU cap across mixed single-COG and mosaic traffic is not supported; use external request concurrency for coarse backpressure.
+- **Example server note:** The command-line default COG uses separate reader-decode and tiler-render limiters; lazy local datasets share one `AppState` limiter sized to `max(ASYNC_GEOTIFF_MAX_DECODE_TASKS, ASYNC_GEOTIFF_MAX_TILE_TASKS)`; `MosaicTiler` uses its own internal limiter. Treat those environment variables as component-level tuning.
+- **Sizing rule:** Do not lower concurrency preemptively. Measure P95 latency and CPU contention first; an overly small permit count adds queueing latency to every tile.
 
-Current `MosaicTiler` owns an internal shared limiter and does not expose a
-builder hook for injecting the non-mosaic limiter. A strict numeric CPU-job cap
-across mixed mosaic and single-COG traffic is therefore unsupported today.
-External request concurrency provides useful coarse backpressure, but is not
-equivalent to one shared permit budget.
+## Access pattern tuning {#access-patterns}
 
-Do not lower tile concurrency preemptively. Measure P95 latency and CPU
-contention first; an unnecessarily small limit adds queueing to every tile.
+- Increase `BlockCache` capacity (e.g., to 1024 MiB) for multi-dataset servers or wide pan/zoom workloads.
+- Prefer ZSTD-compressed COGs over DEFLATE when read latency is critical.
+- Set `ASYNC_GEOTIFF_PREFETCH_RING=0` in the example server (default is `1`) if extra object-store GETs are undesirable.
+- Keep `MosaicConfig::max_assets_per_tile` bounded for untrusted or low-zoom indexes.
 
-## Tune access patterns {#access-patterns}
+## Observability {#observability}
 
-- Increase cache capacity for multi-dataset servers or wide pan/zoom sessions.
-- Prefer ZSTD-compressed COGs over DEFLATE when read latency matters.
-- The example server prefetches a one-block ring by default. Set
-  `ASYNC_GEOTIFF_PREFETCH_RING=0` when extra object-store GETs are undesirable.
-- Keep `MosaicConfig::max_assets_per_tile` bounded for untrusted indexes.
+- **Traces:** `Tiler::tile` and `CogReader::read_window` emit `tracing` spans. Wire `tracing-opentelemetry` in the host application when OTLP export is needed (the crate does not depend on OpenTelemetry).
+- **Metrics:** Record request count, latency percentiles, error rate, and `Ok(None)` rate at the HTTP or application boundary; poll `BlockCache::stats()` separately.
 
-## Export traces and metrics {#observability}
+## Remote access security {#security}
 
-`Tiler::tile` and `CogReader::read_window` emit `tracing` spans. Connect a
-`tracing-opentelemetry` layer in the application when OTLP traces are needed.
-The library intentionally takes no OpenTelemetry dependency.
-
-Record request count, latency, error count, and the `Ok(None)` rate at the HTTP
-or application boundary. Poll cache statistics separately for memory and
-fetch behavior.
-
-## Protect remote access {#security}
-
-Use a strict `HttpAccessPolicy` when mosaic or STAC documents are not trusted.
-Configure credentials on an `object_store` instance rather than embedding them
-in asset identifiers. Avoid logging raw presigned URLs at application
-boundaries outside the library.
+- Pass `HttpAccessPolicy::strict()` to `MosaicTiler` when mosaic or STAC inputs are untrusted.
+- Configure credentials on the `object_store` instance rather than embedding secrets in asset identifiers.
+- Avoid logging raw presigned URLs in application middleware outside the library.

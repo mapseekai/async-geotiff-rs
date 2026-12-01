@@ -1,6 +1,6 @@
 ---
 title: 快速开始
-description: 安装依赖、运行示例服务，并通过库渲染一张瓦片。
+description: 构建依赖安装、示例服务运行与 Rust 库集成步骤。
 weight: 20
 icon: fa-solid fa-rocket
 menus:
@@ -12,4 +12,4 @@ menus:
       icon: fa-solid fa-rocket
 ---
 
-按照最短路径，从全新检出运行到一张可见的地图瓦片。
+涵盖环境要求、本地示例服务启动以及 Rust 库集成示例。

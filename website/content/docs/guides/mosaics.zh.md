@@ -1,36 +1,30 @@
 ---
 title: 镶嵌与 STAC
-description: 从 MosaicJSON、STAC 或自定义数据源渲染重叠 COG 资产。
+description: 使用 MosaicJSON、STAC 或自定义 MosaicSource 合成重叠 COG 资产，并配置并发上限与 HTTP 访问策略。
 weight: 20
 ---
 
-默认启用的 `mosaic` Cargo feature 提供 `MosaicTiler` 和 `MosaicSource` trait；
-不需要镶嵌的应用可以关闭默认 features。由于这也会关闭 `proj`，仍需通用 CRS 转换时
-请使用 `--no-default-features --features proj`。数据源将瓦片坐标映射为资产列表；
-tiler 打开并重投影这些资产，归并重叠像元，然后统一渲染合成结果。
+默认启用的 `mosaic` feature 提供 `MosaicTiler` 与 `MosaicSource` trait。`MosaicSource` 将瓦片坐标映射为有序的 COG 资产列表，`MosaicTiler` 打开并重投影这些资产、归并重叠像元，最后统一渲染。如需禁用镶嵌但保留 `proj`，使用 `--no-default-features --features proj` 构建。
 
 ## MosaicJSON {#mosaicjson}
 
-运行内嵌示例，或传入一个 MosaicJSON 文件：
+运行内置示例或指定本地 MosaicJSON 文件：
 
 ```bash
 cargo run --example mosaic_json
 cargo run --example mosaic_json -- /path/to/mosaic.json
 ```
 
-解析器支持 MosaicJSON 0.0.3。其 quadkey 索引定义在 `WebMercatorQuad` 中；
-将 MosaicJSON 数据源用于 `WorldCRS84Quad` 会返回查询错误。
+解析器支持 MosaicJSON 0.0.3。由于其 quadkey 索引定义在 `WebMercatorQuad` 下，在 `WorldCRS84Quad` 中查询 MosaicJSON 数据源会返回错误。
 
-在进程启动时把示例服务连接到文件：
+启动示例服务并通过 `/mosaic/tiles/...` 提供镶嵌瓦片：
 
 ```bash
 ASYNC_GEOTIFF_MOSAIC=/path/to/mosaic.json \
   cargo run --release --example serve
 ```
 
-镶嵌瓦片随后可通过 `/mosaic/tiles/...` 获取。
-
-## Raster Style 3.0
+## Raster Style 3.0 镶嵌配置 {#style}
 
 ```rust
 let style = TileStyle::from_json(r#"{
@@ -43,36 +37,35 @@ let style = TileStyle::from_json(r#"{
 let tile = mosaic.tile(coord, &style).await?;
 ```
 
-`before_channels` 先合并输入依赖，再执行表达式；`after_channels` 先逐源计算表达式，
-再合并输出。上例的依赖表是 `[1,2,3]`，因此 rank_channel=1 比较源波段 1；
-改为 after_channels 后比较第一个输出，即源波段 3。并列保留源顺序靠前的完整元组。
-mean/median 只对同一组完整有效元组逐通道求值，避免极值相加溢出。
+- `before_channels` 先合并去重后的源依赖波段，再执行表达式；`after_channels` 先对每个源计算表达式，再合并输出通道。上例的依赖表为 `[1, 2, 3]`，因此 `rank_channel: 1` 比较源波段 1；改为 `after_channels` 后则比较第一个输出通道（源波段 3）。
+- 极值并列时保留顺序靠前数据源的完整元组。`mean` 和 `median` 按完整有效元组逐通道计算，并在极值有限输入下避免中间计算溢出。
+- 资产列表始终由服务端 `MosaicSource` 提供，不写入 JSON/Q3 样式。暂不支持源 Alpha 波段，请求时返回能力错误。详见[样式指南](/zh/docs/guides/styling/)。
 
-Q3 请求示例：
+Q3 示例：
 
 ```text
 /mosaic/tiles/WebMercatorQuad/0/0/0.png?version=3.0&type=rgb&bidx=3&bidx=2&bidx=1&method=linear&rescale=0,3000&extensions=%5B%22https%3A%2F%2Fmapseekai.github.io%2Fraster-style%2Fextensions%2Fraster%2Fmosaic%2Fv1.0.0%2Fschema.json%22%5D&extension_fields=%7B%22raster%3Amosaic%22%3A%7B%22pixel_selection%22%3A%22mean%22%2C%22stage%22%3A%22after_channels%22%7D%7D
 ```
 
-MapLibre 的 Source 选择 mosaic 后可以配置阶段和排序通道。资产地址仍由服务端固定，
-JSON/Q3 不携带资产列表。新格式要求显式 mosaic 配置；源 Alpha 波段暂不支持，返回能力错误。
-完整支持范围见[样式指南](/zh/docs/guides/styling/)。
+在 MapLibre 查看器中，将 **Source** 切换为 **mosaic** 后可调整合并阶段与 `rank_channel`。
 
-## 像元选择 {#selection}
+## 像元选择与并发上限 {#selection}
 
 | 策略 | 行为 |
 | --- | --- |
-| `First` | 第一个有效像元获胜；瓦片被完全覆盖后可提前停止。 |
-| `Highest` | 按 rank_channel 选择最大值所在的完整元组。 |
-| `Lowest` | 按 rank_channel 选择最小值所在的完整元组。 |
-| `Mean` | 对有效样本流式求均值，内存不随资产数量增长。 |
-| `Median` | 对有效样本求中位数，完成前需要保留所有参与图像。 |
+| `First` | 首个有效像元生效；瓦片被完全覆盖后提前终止。 |
+| `Highest` | 取 `rank_channel` 最大的完整元组。 |
+| `Lowest` | 取 `rank_channel` 最小的完整元组。 |
+| `Mean` | 对有效样本流式求均值，内存占用不随资产数增长。 |
+| `Median` | 对有效样本求中位数，需保留全部参与图像直至结束（保留上限 256 MiB，同时受 `WorkBudget` 约束）。 |
 
-`bidx` 和 `rank_channel` 都从 1 开始；后者是合并阶段的通道位置。
+`bidx` 与 `rank_channel` 均从 1 开始；`rank_channel` 指合并阶段的通道位置。`First` 和极值并列依赖资产顺序，因此 `MosaicSource` 应返回确定性顺序。
 
-`MosaicConfig` 默认每批并发处理 8 个资产，每个 `MosaicTiler` 的 reader 池最多保留
-256 个已打开 reader，并把每张请求瓦片的资产数硬限制为 64。超过上限时返回错误，
-不会截断资产后返回部分结果。三个限制都通过 builder 配置：
+`MosaicConfig` 默认值：
+
+- `chunk_size`：`8`（每批并发处理的资产数）。
+- `reader_capacity`：`256`（每个 `MosaicTiler` 池中保留的已打开 reader 上限）。
+- `max_assets_per_tile`：`64`（单瓦片资产硬上限；超限直接报错，不截断输出；设为 `0` 仅关闭数量上限）。
 
 ```rust
 use async_geotiff::io::{BlockCache, BlockCacheConfig};
@@ -92,12 +85,11 @@ let mosaic = MosaicTiler::builder(source)
     .build();
 ```
 
-对于不可信或低缩放级别的索引，应保留资产上限以避免请求放大。数据源应提供确定性的资产顺序，
-因为 first 和极值并列时依赖该顺序。Median 保留输入上限为 256 MiB，另受共享工作内存预算约束。
+面对不可信索引或低缩放级别请求时，应保持 `max_assets_per_tile` 开启，避免请求放大。
 
-## STAC 示例 {#stac}
+## STAC 数据源 {#stac}
 
-启用 `stac` 并提供全部三个启动配置：
+启用 `stac` feature 并同时提供以下三个启动环境变量（与 `ASYNC_GEOTIFF_MOSAIC` 互斥）：
 
 ```bash
 ASYNC_GEOTIFF_STAC_URL=https://earth-search.aws.element84.com/v1 \
@@ -106,28 +98,22 @@ ASYNC_GEOTIFF_STAC_ASSET_KEY=visual \
   cargo run --release --example serve --features stac
 ```
 
-API、集合与资产 key 在进程启动时固定。HTTP 查询参数无法把示例变成任意 STAC
-或 COG 代理。
+三个配置在启动时固定，HTTP 查询参数无法将服务转为任意 STAC 或 COG 代理。启动后访问 <http://127.0.0.1:8080/maplibre>（启用 STAC 时默认进入 mosaic 模式）。
 
-启动后打开 <http://127.0.0.1:8080/maplibre>。配置 STAC 时，MapLibre 查看器默认
-选择 mosaic 模式，无需猜测瓦片坐标即可验证目标集合。
+STAC 发现限制与客户端定制：
 
-自定义认证、代理或超时时，在调用 `build()` 前把配置好的 reqwest 0.11
-`ClientBuilder` 传给 `StacSource::with_http_client_builder`。数据源保留这些配置，
-并强制最多十次同源重定向；跨源跳转在发送凭据前被拒绝，传输错误不包含完整 URL。
-已弃用的 `with_http_client` 现在会在 I/O 前报错，因为已构建客户端的重定向策略无法
-覆盖。`StacSource::new` 的签名保持不变。
+- **分页与元数据上限：** 按服务端顺序跟随同源 GET/POST 分页，硬限制为单响应 **1 MiB**、累计响应 **8 MiB**、**128 页**及资产元数据 **8 MiB**；超限直接报错，不返回不完整结果。
+- **自定义 HTTP 客户端：** 需要自定义认证头、代理或超时时，将未 `build()` 的 `reqwest` 0.11 `ClientBuilder` 传入 `StacSource::with_http_client_builder(api_url, builder, collections, asset_key)?`。`StacSource` 保留原有配置，并将重定向策略替换为最多 10 次同源跳转（跨源跳转在发送凭据前拒绝），传输错误不暴露完整 URL。`StacSource::new` 签名保持不变。
+- **已弃用构造函数：** `with_http_client` 和 `with_client` 会在发现阶段直接报错（已构建客户端的重定向策略无法覆盖）；迁移时请将认证头与超时配置放入 `ClientBuilder` 并改用 `with_http_client_builder`。
 
-## HTTP 资产策略 {#http-policy}
+## HTTP 资产访问策略 {#http-policy}
 
-默认策略允许公网和私网 HTTP(S) 资产，但阻止 loopback、link-local 和云元数据地址。
-对于完全不可信的文档，请使用 `HttpAccessPolicy::strict()`：它要求 HTTPS，并额外阻止
-私有地址范围。`permissive()` 只应服务于运维方完全控制的资产列表。
+| 策略 | 允许目标 | 拦截目标 |
+| --- | --- | --- |
+| 默认策略 | 公网与私网 HTTP(S) 主机 | 环回地址、链路本地地址、云元数据地址 |
+| `HttpAccessPolicy::strict()` | 仅公网 HTTPS 主机 | HTTP、私有网段、环回、链路本地、云元数据地址 |
+| `HttpAccessPolicy::permissive()` | 任意 HTTP(S) 主机（仅限运维完全受控的资产列表） | 无 |
 
-示例服务显式允许自身的 HTTP 主机名，供配置的镶嵌读取 `/data` 资产；其他主机使用
-默认策略，不提供环境变量覆盖。接受不可信 mosaic 或 STAC 文档的服务应
-自行构造 `MosaicTiler`，并像上例一样通过 builder 传入 `strict()`。
-
-镶嵌错误和日志会隐藏预签名 URL 的查询字符串。
-访问策略是 URL 解析防护，不是完整的出站代理沙箱。应用仍需负责客户端超时、重定向
-策略、出站防火墙、文档大小限制，以及自己在库外增加的日志。
+- 示例服务会显式放行自身 HTTP 主机名以读取 `/data` 资产，其余主机沿用默认策略（无环境变量覆盖）。接收不可信 MosaicJSON 或 STAC 输入的服务应直接构造 `MosaicTiler` 并传入 `HttpAccessPolicy::strict()`。
+- 镶嵌错误与日志会自动脱敏预签名 URL 中的查询字符串。
+- `HttpAccessPolicy` 仅在 URL 解析阶段校验目标地址，不能替代出站网络防火墙、客户端超时、文档大小上限或业务层的日志脱敏。

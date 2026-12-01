@@ -1,32 +1,21 @@
 ---
 title: Runtime limits and source consistency
-description: Working memory, request admission, cancellation and pinned object snapshots.
+description: Default memory budgets, request admission, deadlines, cancellation, mosaic ordering, and pinned object snapshots.
 weight: 40
 ---
 
-## Active work and memory ownership
+Resource limits, cancellation semantics, mosaic ordering, and snapshot consistency contracts enforced by `async-geotiff` 0.13.
 
-Default readers, tilers and mosaic pools share `WorkBudget::global()`, a
-512 MiB allowance. `WorkBudget::new(bytes)` creates an independent allowance;
-clone and inject the same budget through `ReaderConfig::work_budget`,
-`Tiler::with_work_budget`, and `MosaicTiler::builder(...).work_budget(...)`
-when these objects must share an application limit.
+## Working memory {#memory}
 
-Low-level reservations fail immediately with `AgError::ResourceLimit`. Public
-tile/warp/mosaic requests release the failed attempt, wait for exclusive
-admission, and retry once under the original deadline. Direct `CogReader` calls
-remain fail-fast; individually oversized requests still fail. `used_bytes()`, `peak_bytes()` and `limit_bytes()`
-expose the accounting. Cloned reservations stay live until their last owner is
-dropped, including an already-running blocking job after its caller cancels.
-Managed response buffers retain their byte reservation for the buffer lifetime.
+- **Global and injected budgets:** Default readers, tilers, and mosaic pools share `WorkBudget::global()` (**512 MiB**). Create an isolated budget with `WorkBudget::new(bytes)` and inject clones via `ReaderConfig::work_budget`, `Tiler::with_work_budget`, and `MosaicTiler::builder(...).work_budget(...)`. Inspect accounting via `used_bytes()`, `peak_bytes()`, and `limit_bytes()`.
+- **Retry and failure semantics:** Low-level reservations fail immediately with `AgError::ResourceLimit`. Public tile, warp, and mosaic entrypoints release the failed attempt, wait for exclusive admission, and retry once under the original deadline. Direct `CogReader` calls remain fail-fast, and individually oversized requests always fail.
+- **Reservation lifetime:** Cloned reservations remain held until their last owner drops, including already-running blocking jobs after caller cancellation and managed response buffers for the buffer lifetime.
+- **Scope:** `WorkBudget` bounds active work, not OS RSS. Resident decoded blocks (`BlockCacheConfig::max_bytes`), caller-retained output images, allocator overhead, and TLS/runtime state are accounted separately.
+- **Built-in codec bounds:** Default decoders validate output size against declared block shapes (including typed/planar byte arithmetic and JPEG MCU padding) for uncompressed, Deflate/OldDeflate, LZW, ZSTD, and JPEG blocks. Caller-supplied custom codecs are not covered.
+- **Background prefetch:** Acquires budget non-blockingly and skips when foreground work holds the allowance.
 
-This is an active-work allowance, **not an OS RSS ceiling**. Completed
-caller-owned images, resident decoded caches, allocator overhead, runtime/TLS
-state and unrelated application allocations have different ownership. Set
-`BlockCacheConfig::max_bytes` for decoded-cache residency, share caches deliberately,
-and bound how many completed outputs the application retains.
-
-Reader defaults add per-operation validation:
+Per-operation `ReaderConfig::default()` limits (oversized requests, metadata, or arithmetic overflow fail before allocation/fetch):
 
 | Setting | Default |
 | --- | ---: |
@@ -39,108 +28,27 @@ Reader defaults add per-operation validation:
 | Entries per IFD | 4096 |
 | Concurrent foreground windows | 8 |
 
-Use `ReaderConfig::default()` and override fields explicitly. Oversized ranges,
-metadata and arithmetic overflow fail before the corresponding fetch/allocation.
-Background prefetch uses immediate budget acquisition and skips when foreground
-work owns the allowance. These guards and a small workload are not a proof of
-every codec/backend's behavior on arbitrary input.
+## Request admission and cancellation {#requests}
 
-The default decoder registration now bounds the output of uncompressed,
-Deflate/OldDeflate, LZW, ZSTD and JPEG blocks against the declared block shape.
-Typed/planar byte arithmetic and JPEG MCU padding are included in validation
-and work estimates. This covers the registered implementations; it does not
-make an arbitrary caller-supplied codec implementation safe.
+- **Admission (`RequestLimiter`):** Shared default allows **64** concurrent public tile calls; excess requests fail immediately with `AgError::Overloaded`. Share custom limiters via `Tiler::with_request_limiter` and `MosaicTilerBuilder::request_limiter`. Internal mosaic asset reads do not consume a second admission slot.
+- **Deadlines and cancellation:** Default timeout is **30 s** (covering I/O and permit waits), configurable via `TilerConfig` / `MosaicConfig` (`max_in_flight_requests`, `request_timeout`). `tile_with_options` and single-source `warp_tile_with_options` accept `RequestOptions` with a per-call timeout and cloneable `RequestCancellation`.
+  - Calling `cancel()` returns `AgError::Cancelled`.
+  - Expiration returns `AgError::DeadlineExceeded`. Any result observed at or after the deadline returns `DeadlineExceeded` (even if an underlying result or transport error is ready); transport errors observed before the deadline retain their original error.
+  - Cancellation is cooperative: it halts subsequent pipeline stages and drops pending I/O, but does not preempt running CPU instructions or remote server handlers. Running blocking tasks hold their admission and budget until completion.
+  - HTTP client/TLS initialization runs off async workers under a separate bounded limit.
+- **Opening outside tile requests:** Direct `CogReader` opens happen outside tile timeouts; wrap them in an application timeout when needed.
+- **Example server propagation:** `ASYNC_GEOTIFF_MAX_IN_FLIGHT_REQUESTS` and `ASYNC_GEOTIFF_REQUEST_TIMEOUT_MS` propagate to default COG, lazy local, MosaicJSON, and STAC paths (including dataset lookup/open), replacing the 64-request / 30 s defaults rather than layering on top. Transport connect/read timeouts stay independent. `ASYNC_GEOTIFF_PREFETCH_RING` applies only to single-COG readers (mosaic asset readers keep zero prefetch).
+- **Error redaction:** HTTP mosaic asset error labels strip URL userinfo, query strings, and fragments (including policy rejections). Object-store keys keep their original semantics.
 
-## Request admission, deadlines and cancellation
+## Mosaic ordering and bands {#mosaic}
 
-The default `RequestLimiter` is shared across public tile calls and admits
-64 requests. Excess calls return `AgError::Overloaded` immediately. Custom
-limiters can be shared using `Tiler::with_request_limiter` and
-`MosaicTilerBuilder::request_limiter`. Internal mosaic child work does not
-consume a second request admission.
+- **Asset order:** MosaicJSON deduplication preserves first-seen paint order. Prefix lookups traverse matching quadkeys in lexical order while preserving each key's list order.
+- **Selection and tuples:** `raster:mosaic` configures `pixel_selection`, `stage`, and 1-based `rank_channel` (`Highest`/`Lowest`). `before_channels` uses deduplicated source dependencies sorted by band number; `after_channels` uses evaluated output channels. Only complete valid tuples participate; `Highest`/`Lowest` preserve the winning source's complete tuple with source order breaking ties.
+- **Per-band warp and output:** Dependencies warp independently so unrelated bands' NoData never affects interpolation. Gamma, colormap, and opacity run once after reduction. Calibration other than `none` returns an error (`unscale` is removed). `Tiler::warp_tile` returns compact dependencies (or evaluated channels for `after_channels`), not all source bands.
 
-The default request timeout is 30 seconds, including I/O and permit waits.
-`TilerConfig` and `MosaicConfig` expose `max_in_flight_requests` and
-`request_timeout`; use `..Default::default()` when constructing these configs.
-`tile_with_options` (and single-source `warp_tile_with_options`) accepts a
-`RequestOptions` containing a per-call timeout and a cloneable
-`RequestCancellation`. Calling `cancel()` on any clone ends the request with
-`AgError::Cancelled`; expiration returns `AgError::DeadlineExceeded`.
-Results observed at or after the deadline return `DeadlineExceeded`, even if
-an underlying operation is ready with a result or transport error. Earlier
-transport failures retain their original error.
+## Pinned object snapshots {#snapshots}
 
-Cancellation is cooperative. It stops later pipeline stages and drops pending
-I/O, but does not preempt an arbitrary running CPU instruction or remote server
-handler. Blocking work retains its admission/accounting until it finishes.
-HTTP client/TLS initialization runs off async workers under a separate bounded
-limit; local workload telemetry distinguishes request return from later activity.
-
-The example server exposes:
-
-- `ASYNC_GEOTIFF_MAX_IN_FLIGHT_REQUESTS` (positive integer).
-- `ASYNC_GEOTIFF_REQUEST_TIMEOUT_MS` (positive integer milliseconds).
-
-HTTP admission and timeout include dataset lookup/opening. Library callers that
-open a `CogReader` directly outside a tile request should apply their own outer
-timeout when an application deadline must include that initial open.
-
-The server passes the configured timeout and a shared library request limiter
-to default, lazy local, MosaicJSON and STAC tile paths. Raising the HTTP values
-does not leave an additional fixed 30-second total request deadline or 64-request
-admission cap. Transport connection/read timeouts remain independent. Running
-CPU work retains its library admission until it drains after HTTP cancellation.
-`ASYNC_GEOTIFF_PREFETCH_RING` applies to default and lazy local single-COG
-readers; mosaic asset readers retain their zero-prefetch default.
-
-HTTP mosaic asset error labels remove URL userinfo, query strings and fragments,
-including when opening is rejected by the access policy. Store-backed asset
-keys retain their existing semantics; they are not interpreted as HTTP URLs.
-
-## Mosaic ordering and selected bands
-
-MosaicJSON assets retain their listed paint order during deduplication. Prefix
-lookups traverse matching quadkeys in lexical order and retain the first
-occurrence of each asset, preserving each key's list order.
-
-Mosaic selection comes from the Raster Style document, including
-`pixel_selection`, `stage`, and the one-based `rank_channel` for Highest/Lowest.
-Before channels, the input tuple contains deduplicated source dependencies sorted
-by band number; after channels, it contains evaluated output channels. Every
-component must be valid for the asset's tuple to participate. Highest/Lowest
-keep a complete tuple from the winning asset, with source order breaking ties.
-
-Dependencies are warped independently so unrelated bands' nodata cannot affect
-interpolation. Gamma, color mapping and opacity run once after reduction.
-Calibration other than `none` currently returns an error; the old `unscale`
-parameter is removed. Public `Tiler::warp_tile` returns compact dependencies or,
-for `after_channels`, evaluated channels. It no longer returns every source band.
-
-## Pinned object snapshots
-
-Managed `open_http` and `open_object_store` use
-`SnapshotPolicy::RequireValidator` by default. A strong ETag or immutable object
-version must be available. Conditional reads and decoded-cache identity pin
-metadata and pixels to that snapshot; a changed source produces an error
-instead of a mixed-version tile. Version-aware stores may continue serving the
-pinned old version. LocalFileSystem managed opens supply validators, so the
-checked-in fixtures do not need to waive this contract.
-
-An opaque `ObjectReader` does not expose its underlying store for conditional
-requests. Passing it to `.open(reader)` therefore requires explicit
-`.snapshot_policy(SnapshotPolicy::AssumeImmutable)`. This is a caller guarantee,
-not verified snapshot consistency. Use it only for a source the caller keeps
-immutable, or migrate to a managed store open.
-
-Validator consistency depends on truthful validators and the backend's atomic
-write contract. It cannot detect a server that changes bytes while reusing the
-same validator, or raw in-place filesystem writes that violate that contract.
-
-There is no automatic source refresh. Reopen a direct reader to discover the
-current validator. For mosaics, call `invalidate_source(key, source_id)` so the
-next lookup opens a fresh snapshot, or use a new source version identity.
-Invalidation does not mutate an existing reader `Arc`: it retains its original
-snapshot, and uncached reads fail if the old version is no longer available.
-New reader/cache identities include the validator and size, preventing stale
-decoded blocks from being reused as new imagery.
-
+- **Managed opens (`open_http`, `open_object_store`):** Default to `SnapshotPolicy::RequireValidator`, requiring a strong ETag or immutable object version. Conditional reads and cache keys pin metadata and pixels to that snapshot (including managed `LocalFileSystem` opens); source mutations fail with an error rather than producing mixed-version tiles, while versioned stores may keep serving the pinned version.
+- **Opaque readers (`.open(reader)`):** `ObjectReader` does not expose conditional reads, so `.open(reader)` requires explicit `.snapshot_policy(SnapshotPolicy::AssumeImmutable)`. This is a caller guarantee, not verified consistency; use managed opens whenever possible.
+- **Backend contract:** Consistency relies on truthful validators and atomic writes; it cannot detect servers reusing validators for modified bytes or non-atomic in-place filesystem writes.
+- **Refresh and invalidation:** There is no automatic refresh. Reopen direct readers to pick up a new validator. For mosaics, call `invalidate_source(key, source_id)` or supply a new source version identity; existing reader `Arc`s keep their original snapshot (uncached reads fail if the old version disappears), and new cache keys include validator and size so stale decoded blocks are never reused.

@@ -4,35 +4,35 @@ hero:
   align: center
   eyebrow: async-geotiff 0.13 · Raster Style 3.0
   title_lines:
-    - words: [{ text: Cloud-native rasters. }]
-    - words: [{ text: Fast XYZ tiles. }]
-  lead: Read Cloud-Optimized GeoTIFFs asynchronously, reproject them, style pixels, and render map tiles without GDAL.
+    - words: [{ text: Async COG reading. }]
+    - words: [{ text: XYZ tile rendering. }]
+  lead: Pure-Rust library for reading Cloud-Optimized GeoTIFFs, reprojecting rasters, applying Raster Style 3.0, and encoding map tiles without GDAL.
   actions:
     - { label: Get started, url: docs/get-started/, icon: fa-solid fa-rocket, style: primary }
     - { label: View on GitHub, url: 'https://github.com/mapseekai/async-geotiff-rs', icon: fa-brands fa-github, style: ghost }
     - { label: API reference, url: 'https://docs.rs/async-geotiff', icon: fa-solid fa-code, style: ghost }
 
 cards:
-  eyebrow: From bytes to map tiles
-  title: Use the layer you need
+  eyebrow: Capabilities
+  title: Core components
   columns: 3
   items:
     - title: Read COGs
-      desc: Open HTTPS or object-store assets and share one bounded decoded-block cache.
+      desc: Open HTTPS or object-store assets with a shared, byte-bounded decoded-block cache.
       icon: fa-solid fa-cloud-arrow-down
       url: docs/get-started/library-usage/
     - title: Render and style
-      desc: Use Raster Style JSON/Q3 to produce PNG or lossless WebP tiles with rescaling, colormaps, resampling, and band math.
+      desc: Parse Raster Style 3.0 JSON or Q3 queries to render PNG or lossless WebP tiles with stretch, colormaps, resampling, and band math.
       icon: fa-solid fa-palette
       url: docs/guides/styling/
     - title: Build mosaics
-      desc: Combine MosaicJSON, STAC, or custom asset sources with bounded fan-out and CPU work.
+      desc: Composite MosaicJSON, STAC, or custom asset sources with bounded fan-out and CPU concurrency.
       icon: fa-solid fa-layer-group
       url: docs/guides/mosaics/
 
 cta:
-  title: Run the interactive example server.
-  text: Browse local COGs with MapLibre, OpenLayers, or Leaflet, or point the server at a remote COG.
+  title: Run the example server.
+  text: Browse local COGs in MapLibre, OpenLayers, or Leaflet, or pass a remote COG URL.
   label: Quick start
   url: docs/get-started/quick-start/
   style: primary
