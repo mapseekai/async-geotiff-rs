@@ -96,24 +96,28 @@ For multiple COGs, create one block cache and give every reader a stable,
 distinct source ID:
 
 ```rust
-use std::sync::Arc;
+use async_geotiff::io::{BlockCache, BlockCacheConfig, CogReader};
 
-use async_geotiff::io::{BlockCache, CacheConfig, CogReader};
-
-let cache = Arc::new(BlockCache::new(CacheConfig::default()));
+let cache = BlockCache::new(BlockCacheConfig::default());
 
 let first = CogReader::builder()
     .source_id("scene-a")
-    .block_cache(Arc::clone(&cache))
+    .block_cache(cache.clone())
     .open_http("https://example.com/a.tif")
     .await?;
 
 let second = CogReader::builder()
     .source_id("scene-b")
-    .block_cache(Arc::clone(&cache))
+    .block_cache(cache)
     .open_http("https://example.com/b.tif")
     .await?;
 ```
+
+A call to `CogReader::read_window` returns an owned `ImageData`.
+`Tiler::warp_tile` returns `Option<ImageData>`. It returns `None` when the read
+window is empty or the tile falls outside the projection's valid domain. A valid
+window can yield an image whose mask marks every pixel invalid.
+You can move the pixels and mask directly into the next processing stage.
 
 Readers with the same cache share its default 512 MiB budget for resident
 decoded blocks. Reuse a source ID only for the same logical COG because the ID

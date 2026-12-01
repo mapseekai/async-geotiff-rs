@@ -3,7 +3,8 @@
 
 use crate::error::AgResult;
 use crate::io::CogReader;
-use ndarray::{Array3, Axis};
+use crate::pixel::{ImageData, PixelData};
+use ndarray::{Array2, Array3, Axis};
 
 /// How a statistics set was obtained; embedded or sampled values may be approximate.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -96,7 +97,7 @@ pub struct DatasetStats {
 }
 
 /// Per-band stats from a planar `(bands, H, W)` f64 array, excluding
-/// `nodata` and non-finite samples. `hist_bins` is the histogram resolution,
+/// `nodata` and non-finite samples. `bin_count` is the histogram resolution,
 /// clamped to at least one bin. An empty band has min/max `0.0`/`1.0`, zero
 /// mean and deviation, and zero bin counts.
 pub fn band_stats_from_f64(
@@ -104,73 +105,85 @@ pub fn band_stats_from_f64(
     nodata: Option<f64>,
     bin_count: usize,
 ) -> Vec<BandStats> {
+    band_stats(samples, None, nodata, bin_count)
+}
+
+fn band_stats<T: Copy + Into<f64>>(
+    samples: &Array3<T>,
+    mask: Option<&Array2<bool>>,
+    nodata: Option<f64>,
+    bin_count: usize,
+) -> Vec<BandStats> {
     let bins = bin_count.max(1);
-    // A sample counts toward stats only if finite and not nodata.
-    let is_valid = |v: f64| {
-        if !v.is_finite() {
-            return false;
-        }
-        match nodata {
-            Some(nd) => nd.is_nan() || (v - nd).abs() >= 1e-9,
-            None => true,
-        }
-    };
-    let mut out = Vec::with_capacity(samples.shape()[0]);
-    for b in 0..samples.shape()[0] {
-        let band = samples.index_axis(Axis(0), b);
-        let mut min = f64::INFINITY;
-        let mut max = f64::NEG_INFINITY;
-        let mut mean = 0.0_f64;
-        let mut m2 = 0.0_f64;
-        let mut count = 0_u64;
-        for &v in band.iter() {
-            if !is_valid(v) {
-                continue;
+    let is_valid =
+        |&v: &f64| v.is_finite() && nodata.is_none_or(|nd| nd.is_nan() || (v - nd).abs() >= 1e-9);
+    samples
+        .axis_iter(Axis(0))
+        .map(|band| match mask {
+            Some(mask) => {
+                assert_eq!(
+                    band.dim(),
+                    mask.dim(),
+                    "image mask must match the band grid"
+                );
+                // Both iterators follow logical pixel order, regardless of strides.
+                summarize_band(bins, || {
+                    band.iter()
+                        .zip(mask.iter())
+                        .filter_map(|(&v, &valid)| valid.then_some(v.into()))
+                        .filter(is_valid)
+                })
             }
-            min = min.min(v);
-            max = max.max(v);
-            count += 1;
-            let delta = v - mean;
-            mean += delta / count as f64;
-            m2 += delta * (v - mean);
-        }
-        if count == 0 {
-            out.push(BandStats {
+            None => summarize_band(bins, || band.iter().map(|&v| v.into()).filter(is_valid)),
+        })
+        .collect()
+}
+
+fn summarize_band<Samples: Iterator<Item = f64>>(
+    bins: usize,
+    valid_samples: impl Fn() -> Samples,
+) -> BandStats {
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    let mut mean = 0.0_f64;
+    let mut m2 = 0.0_f64;
+    let mut count = 0_u64;
+    for v in valid_samples() {
+        min = min.min(v);
+        max = max.max(v);
+        count += 1;
+        let delta = v - mean;
+        mean += delta / count as f64;
+        m2 += delta * (v - mean);
+    }
+    if count == 0 {
+        return BandStats {
+            min: 0.0,
+            max: 1.0,
+            mean: 0.0,
+            stddev: 0.0,
+            histogram: Histogram {
                 min: 0.0,
                 max: 1.0,
-                mean: 0.0,
-                stddev: 0.0,
-                histogram: Histogram {
-                    min: 0.0,
-                    max: 1.0,
-                    counts: vec![0; bins],
-                },
-            });
-            continue;
-        }
-        let var = m2 / count as f64;
-        let stddev = var.max(0.0).sqrt();
-        let mut counts = vec![0u64; bins];
-        let span = (max - min).max(1e-12);
-        for &v in band.iter() {
-            if !is_valid(v) {
-                continue;
-            }
-            let mut idx = (((v - min) / span) * bins as f64) as usize;
-            if idx >= bins {
-                idx = bins - 1;
-            }
-            counts[idx] += 1;
-        }
-        out.push(BandStats {
-            min,
-            max,
-            mean,
-            stddev,
-            histogram: Histogram { min, max, counts },
-        });
+                counts: vec![0; bins],
+            },
+        };
     }
-    out
+    let var = m2 / count as f64;
+    let stddev = var.max(0.0).sqrt();
+    let mut counts = vec![0u64; bins];
+    let span = (max - min).max(1e-12);
+    for v in valid_samples() {
+        let idx = (((v - min) / span) * bins as f64) as usize;
+        counts[idx.min(bins - 1)] += 1;
+    }
+    BandStats {
+        min,
+        max,
+        mean,
+        stddev,
+        histogram: Histogram { min, max, counts },
+    }
 }
 
 /// Parse embedded stats from a COG's GDAL_METADATA XML, falling back to
@@ -282,23 +295,18 @@ pub fn parse_embedded_stats(
 const HIST_BINS: usize = 256;
 
 /// Statistics over the same valid samples carried by an image.
-pub(crate) fn band_stats_from_image(
-    image: &crate::pixel::ImageData,
-    bin_count: usize,
-) -> Vec<BandStats> {
-    let mut arr = image.pixels.as_f64();
-    if let Some(mask) = &image.mask {
-        for mut band in arr.to_mut().axis_iter_mut(Axis(0)) {
-            ndarray::Zip::from(&mut band)
-                .and(mask)
-                .for_each(|value, &valid| {
-                    if !valid {
-                        *value = f64::NAN;
-                    }
-                });
-        }
+pub(crate) fn band_stats_from_image(image: &ImageData, bin_count: usize) -> Vec<BandStats> {
+    let mask = image.mask.as_ref();
+    let nodata = image.nodata;
+    match &image.pixels {
+        PixelData::U8(samples) => band_stats(samples, mask, nodata, bin_count),
+        PixelData::U16(samples) => band_stats(samples, mask, nodata, bin_count),
+        PixelData::I16(samples) => band_stats(samples, mask, nodata, bin_count),
+        PixelData::U32(samples) => band_stats(samples, mask, nodata, bin_count),
+        PixelData::I32(samples) => band_stats(samples, mask, nodata, bin_count),
+        PixelData::F32(samples) => band_stats(samples, mask, nodata, bin_count),
+        PixelData::F64(samples) => band_stats(samples, mask, nodata, bin_count),
     }
-    band_stats_from_f64(&arr, image.nodata, bin_count)
 }
 
 /// Read embedded `STATISTICS_*` tags or estimate statistics from the smallest
@@ -357,7 +365,7 @@ pub async fn load_dataset_stats(reader: &CogReader) -> AgResult<Option<DatasetSt
     let stats = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let _work = work;
-        crate::request::RequestContext::run_blocking(request, || {
+        crate::request::RequestContext::run_blocking(request.as_ref(), || {
             Ok(band_stats_from_image(&img, HIST_BINS))
         })
     })
@@ -526,6 +534,39 @@ mod tests {
         assert_eq!((stats[0].min, stats[0].max, stats[0].mean), (1.0, 5.0, 3.0));
         assert_eq!(stats[0].histogram.counts.iter().sum::<u64>(), 3);
         assert_eq!(image.pixels.as_f64()[[0, 1, 0]], 9999.0);
+    }
+
+    #[test]
+    fn masked_image_statistics_use_logical_order_for_every_pixel_type() {
+        use ndarray::{array, s};
+
+        let samples =
+            array![[[1, 7, 255], [3, 5, 9]], [[11, 7, 254], [15, 19, 25]]].permuted_axes([0, 2, 1]);
+        let mask = array![[false, true], [true, true], [true, true]].slice_move(s![..;-1, ..]);
+        for pixels in [
+            PixelData::U8(samples.mapv(|v| v as u8)),
+            PixelData::U16(samples.mapv(|v| v as u16)),
+            PixelData::I16(samples.mapv(|v| v as i16)),
+            PixelData::U32(samples.mapv(|v| v as u32)),
+            PixelData::I32(samples.clone()),
+            PixelData::F32(samples.mapv(|v| v as f32)),
+            PixelData::F64(samples.mapv(f64::from)),
+        ] {
+            let image = ImageData {
+                pixels,
+                mask: Some(mask.clone()),
+                bbox: crate::bounds::Bbox::new(0.0, 0.0, 2.0, 3.0),
+                crs: crate::crs::Crs::epsg(4326),
+                transform: crate::bounds::GeoTransform::from_gdal(&[0.0, 1.0, 0.0, 3.0, 0.0, -1.0]),
+                nodata: Some(7.0),
+            };
+            let stats = band_stats_from_image(&image, 4);
+            assert_eq!(stats.len(), 2);
+            for (band, expected) in stats.iter().zip([(1.0, 9.0, 4.5), (11.0, 25.0, 17.5)]) {
+                assert_eq!((band.min, band.max, band.mean), expected);
+                assert_eq!(band.histogram.counts, [1, 1, 1, 1]);
+            }
+        }
     }
 
     #[test]

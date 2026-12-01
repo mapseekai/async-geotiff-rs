@@ -99,7 +99,7 @@ impl Reducer<EmptyReducer> {
         }
     }
 
-    pub fn feed(mut self, image: &ImageData) -> AgResult<Reducer<NonEmptyReducer>> {
+    pub fn feed(mut self, image: ImageData) -> AgResult<Reducer<NonEmptyReducer>> {
         self.feed_impl(image)?;
         Ok(Reducer {
             method: self.method,
@@ -124,7 +124,7 @@ impl<State> Reducer<State> {
     /// rio-tiler) so every selection method reduces over one numeric type;
     /// the composite is narrowed back at render time. The validity mask
     /// combines the asset mask, NoData and finiteness across the entire tuple.
-    fn feed_impl(&mut self, image: &ImageData) -> AgResult<()> {
+    fn feed_impl(&mut self, image: ImageData) -> AgResult<()> {
         let shape = (
             image.pixels.bands(),
             image.pixels.height(),
@@ -160,8 +160,16 @@ impl<State> Reducer<State> {
                 "outside the input tuple",
             ));
         }
-        // (bands, h, w), borrowed for F64.
-        let arr = image.pixels.as_f64();
+        let retains_pixels = match self.method {
+            PixelSelection::Median => true,
+            PixelSelection::Mean => false,
+            _ => self.acc.is_none(),
+        };
+        let arr = if retains_pixels {
+            Cow::Owned(image.pixels.into_f64())
+        } else {
+            image.pixels.as_f64()
+        };
         // Normalize whole-tuple validity once for every selection method.
         let mask = Array2::from_shape_fn((shape.1, shape.2), |(r, c)| {
             image.mask.as_ref().is_none_or(|mask| mask[[r, c]])
@@ -172,7 +180,7 @@ impl<State> Reducer<State> {
         });
         if self.bbox.is_none() {
             self.bbox = Some(image.bbox);
-            self.crs = Some(image.crs.clone());
+            self.crs = Some(image.crs);
             self.transform = Some(image.transform);
         }
         match self.method {
@@ -350,7 +358,7 @@ impl<State> Reducer<State> {
 }
 
 impl Reducer<NonEmptyReducer> {
-    pub fn feed(&mut self, image: &ImageData) -> AgResult<()> {
+    pub fn feed(&mut self, image: ImageData) -> AgResult<()> {
         self.feed_impl(image)
     }
 
@@ -502,12 +510,36 @@ mod tests {
         image_from_arrays(arr, Some(mask))
     }
 
-    fn reduce(method: PixelSelection, images: &[ImageData]) -> ImageData {
-        let mut reducer = Reducer::new(method).feed(&images[0]).unwrap();
-        for image in &images[1..] {
+    fn reduce(method: PixelSelection, images: impl IntoIterator<Item = ImageData>) -> ImageData {
+        let mut images = images.into_iter();
+        let mut reducer = Reducer::new(method).feed(images.next().unwrap()).unwrap();
+        for image in images {
             reducer.feed(image).unwrap();
         }
         reducer.finish()
+    }
+
+    #[test]
+    fn retained_f64_inputs_reuse_their_pixel_buffers() {
+        for method in [
+            PixelSelection::First,
+            PixelSelection::Highest,
+            PixelSelection::Lowest,
+            PixelSelection::Median,
+        ] {
+            let first = img(&[1.0], &[true]);
+            let first_pointer = first.pixels.as_f64().as_ptr();
+            let mut reducer = Reducer::new(method).feed(first).unwrap();
+            if method == PixelSelection::Median {
+                let second = img(&[2.0], &[true]);
+                let second_pointer = second.pixels.as_f64().as_ptr();
+                reducer.feed(second).unwrap();
+                assert_eq!(reducer.stack[0].0.as_ptr(), first_pointer);
+                assert_eq!(reducer.stack[1].0.as_ptr(), second_pointer);
+            } else {
+                assert_eq!(reducer.finish().pixels.as_f64().as_ptr(), first_pointer);
+            }
+        }
     }
 
     #[test]
@@ -523,7 +555,7 @@ mod tests {
                 let mut first = img(&[nd], &[true]);
                 first.mask = None;
                 first.nodata = Some(nd);
-                let out = reduce(method, &[first, img(&[100.0], &[true])]);
+                let out = reduce(method, [first, img(&[100.0], &[true])]);
                 assert_eq!(out.pixels.to_f64()[[0, 0, 0]], 100.0, "{method:?}");
                 assert!(out.mask.unwrap()[[0, 0]]);
             }
@@ -539,10 +571,10 @@ mod tests {
             PixelSelection::Mean,
             PixelSelection::Median,
         ] {
-            let mut reducer = Reducer::new(method).feed(&img(&[1.0], &[true])).unwrap();
+            let mut reducer = Reducer::new(method).feed(img(&[1.0], &[true])).unwrap();
             let mut shifted = img(&[2.0], &[true]);
             shifted.transform = shifted.transform.translated(1.0, 0.0);
-            assert!(reducer.feed(&shifted).is_err(), "{method:?}");
+            assert!(reducer.feed(shifted).is_err(), "{method:?}");
         }
     }
 
@@ -556,7 +588,7 @@ mod tests {
             PixelSelection::Mean,
             PixelSelection::Median,
         ] {
-            let reducer = Reducer::new(method).feed(&image).unwrap();
+            let reducer = Reducer::new(method).feed(image.clone()).unwrap();
             assert!(!reducer.is_done(), "{method:?}");
             assert_eq!(
                 reducer.finish().mask.unwrap(),
@@ -567,7 +599,7 @@ mod tests {
     }
 
     fn assert_reduction(method: PixelSelection, images: &[ImageData], expected: &[f64]) {
-        let out = reduce(method, images);
+        let out = reduce(method, images.iter().cloned());
         let actual = out.pixels.to_f64();
         assert_eq!(actual.len(), expected.len());
         for (&actual, &expected) in actual.iter().zip(expected) {
@@ -605,7 +637,7 @@ mod tests {
             (PixelSelection::Mean, [4.0 / 3.0, 6.5, 43.0, 65.0]),
             (PixelSelection::Median, [1.0, 6.5, 20.0, 65.0]),
         ] {
-            let out = reduce(method, &images);
+            let out = reduce(method, images.iter().cloned());
             assert_eq!(
                 out.mask.unwrap().into_raw_vec_and_offset().0,
                 [true, true, false]
@@ -619,7 +651,7 @@ mod tests {
             }
         }
 
-        let tied = reduce(PixelSelection::Highest, &images[..2]);
+        let tied = reduce(PixelSelection::Highest, images.into_iter().take(2));
         assert_eq!(tied.pixels.to_f64()[[1, 0, 0]], 10.0);
     }
 
@@ -660,10 +692,10 @@ mod tests {
     #[test]
     fn first_fills_holes_in_order_and_short_circuits() {
         let mut r = Reducer::new(PixelSelection::First)
-            .feed(&img(&[1.0, 0.0], &[true, false]))
+            .feed(img(&[1.0, 0.0], &[true, false]))
             .unwrap();
         assert!(!r.is_done()); // pixel 1 still invalid
-        r.feed(&img(&[9.0, 2.0], &[true, true])).unwrap();
+        r.feed(img(&[9.0, 2.0], &[true, true])).unwrap();
         assert!(r.is_done()); // all valid now
         let out = r.finish();
         let d = out.pixels.to_f64();
@@ -674,34 +706,34 @@ mod tests {
     #[test]
     fn highest_takes_max_lowest_takes_min() {
         let mut hi = Reducer::new(PixelSelection::Highest)
-            .feed(&img(&[1.0], &[true]))
+            .feed(img(&[1.0], &[true]))
             .unwrap();
-        hi.feed(&img(&[5.0], &[true])).unwrap();
-        hi.feed(&img(&[3.0], &[true])).unwrap();
+        hi.feed(img(&[5.0], &[true])).unwrap();
+        hi.feed(img(&[3.0], &[true])).unwrap();
         assert_eq!(hi.finish().pixels.to_f64()[[0, 0, 0]], 5.0);
 
         let mut lo = Reducer::new(PixelSelection::Lowest)
-            .feed(&img(&[4.0], &[true]))
+            .feed(img(&[4.0], &[true]))
             .unwrap();
-        lo.feed(&img(&[2.0], &[true])).unwrap();
+        lo.feed(img(&[2.0], &[true])).unwrap();
         assert_eq!(lo.finish().pixels.to_f64()[[0, 0, 0]], 2.0);
     }
 
     #[test]
     fn mean_and_median_skip_invalid_and_never_short_circuit() {
         let mut me = Reducer::new(PixelSelection::Mean)
-            .feed(&img(&[2.0], &[true]))
+            .feed(img(&[2.0], &[true]))
             .unwrap();
-        me.feed(&img(&[6.0], &[true])).unwrap();
-        me.feed(&img(&[100.0], &[false])).unwrap(); // ignored
+        me.feed(img(&[6.0], &[true])).unwrap();
+        me.feed(img(&[100.0], &[false])).unwrap(); // ignored
         assert!(!me.is_done()); // stack family: no short-circuit
         assert_eq!(me.finish().pixels.to_f64()[[0, 0, 0]], 4.0);
 
         let mut md = Reducer::new(PixelSelection::Median)
-            .feed(&img(&[1.0], &[true]))
+            .feed(img(&[1.0], &[true]))
             .unwrap();
-        md.feed(&img(&[10.0], &[true])).unwrap();
-        md.feed(&img(&[3.0], &[true])).unwrap();
+        md.feed(img(&[10.0], &[true])).unwrap();
+        md.feed(img(&[3.0], &[true])).unwrap();
         assert_eq!(md.finish().pixels.to_f64()[[0, 0, 0]], 3.0);
     }
 
@@ -711,21 +743,21 @@ mod tests {
         // higher value at the pixel, so a correct Highest must read it even
         // though the tile was already "filled" after the first asset.
         let mut hi = Reducer::new(PixelSelection::Highest)
-            .feed(&img(&[3.0], &[true]))
+            .feed(img(&[3.0], &[true]))
             .unwrap();
         assert!(
             !hi.is_done(),
             "Highest must never short-circuit (it needs a global max)"
         );
-        hi.feed(&img(&[7.0], &[true])).unwrap();
+        hi.feed(img(&[7.0], &[true])).unwrap();
         assert!(!hi.is_done());
         assert_eq!(hi.finish().pixels.to_f64()[[0, 0, 0]], 7.0);
 
         let mut lo = Reducer::new(PixelSelection::Lowest)
-            .feed(&img(&[3.0], &[true]))
+            .feed(img(&[3.0], &[true]))
             .unwrap();
         assert!(!lo.is_done());
-        lo.feed(&img(&[1.0], &[true])).unwrap();
+        lo.feed(img(&[1.0], &[true])).unwrap();
         assert_eq!(lo.finish().pixels.to_f64()[[0, 0, 0]], 1.0);
     }
 
@@ -735,13 +767,13 @@ mod tests {
         let r = Reducer::new(PixelSelection::First);
         assert!(!r.is_done(), "no assets fed → not done");
         let mut r = r
-            .feed(&img(&[1.0, 0.0, 0.0], &[true, false, false]))
+            .feed(img(&[1.0, 0.0, 0.0], &[true, false, false]))
             .unwrap();
         assert!(!r.is_done());
-        r.feed(&img(&[0.0, 2.0, 0.0], &[false, true, false]))
+        r.feed(img(&[0.0, 2.0, 0.0], &[false, true, false]))
             .unwrap();
         assert!(!r.is_done());
-        r.feed(&img(&[0.0, 0.0, 3.0], &[false, false, true]))
+        r.feed(img(&[0.0, 0.0, 3.0], &[false, false, true]))
             .unwrap();
         assert!(r.is_done(), "all three pixels filled → done");
     }
@@ -756,20 +788,20 @@ mod tests {
     fn median_and_mean_are_nan_safe() {
         // Non-finite samples are invalid even when the supplied mask is true.
         let mut md = Reducer::new(PixelSelection::Median)
-            .feed(&img(&[1.0], &[true]))
+            .feed(img(&[1.0], &[true]))
             .unwrap();
-        md.feed(&img(&[f64::NAN], &[true])).unwrap();
-        md.feed(&img(&[3.0], &[true])).unwrap();
+        md.feed(img(&[f64::NAN], &[true])).unwrap();
+        md.feed(img(&[3.0], &[true])).unwrap();
         let v = md.finish().pixels.to_f64()[[0, 0, 0]];
         // NaN is excluded: median of [1.0, 3.0] = 2.0
         assert!(v.is_finite()); // no panic
         assert_eq!(v, 2.0);
 
         let mut me = Reducer::new(PixelSelection::Mean)
-            .feed(&img(&[2.0], &[true]))
+            .feed(img(&[2.0], &[true]))
             .unwrap();
-        me.feed(&img(&[f64::NAN], &[true])).unwrap();
-        me.feed(&img(&[4.0], &[true])).unwrap();
+        me.feed(img(&[f64::NAN], &[true])).unwrap();
+        me.feed(img(&[4.0], &[true])).unwrap();
         // NaN filtered out: mean of [2.0, 4.0] = 3.0
         assert_eq!(me.finish().pixels.to_f64()[[0, 0, 0]], 3.0);
     }

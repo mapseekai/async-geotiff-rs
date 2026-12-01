@@ -164,7 +164,7 @@ pub(super) async fn prefetch_blocks(
     level: usize,
     coords: &[(usize, usize)],
     source: &Arc<str>,
-    cache: &Arc<BlockCache>,
+    cache: &BlockCache,
     cpu: &CpuLimiter,
     reader: &ObjectReader,
     redact_errors: bool,
@@ -364,7 +364,7 @@ impl CogReader {
                     let sem = self.cpu.clone();
                     let work = work.clone();
                     let metadata_guard = self.metadata_reservations.clone();
-                    let cache = Arc::clone(&self.block_cache);
+                    let cache = self.block_cache.clone();
                     // Capture before JoinSet::spawn; its child task does not
                     // inherit the request's task-local scope.
                     let request = crate::request::RequestContext::current();
@@ -385,9 +385,10 @@ impl CogReader {
                                     let _permit = permit;
                                     let _work = work;
                                     let _metadata_guard = metadata_guard;
-                                    crate::request::RequestContext::run_blocking(request, || {
-                                        crate::io::decode::decode_tile(tile, decode_dimensions)
-                                    })
+                                    crate::request::RequestContext::run_blocking(
+                                        request.as_ref(),
+                                        || crate::io::decode::decode_tile(tile, decode_dimensions),
+                                    )
                                 })
                                 .await
                                 .map_err(|e| AgError::Tiff(format!("join: {e}")))??;
@@ -545,7 +546,7 @@ impl CogReader {
         }
         let tiff = Arc::clone(&self.tiff);
         let reader = self.reader.clone();
-        let cache = Arc::clone(&self.block_cache);
+        let cache = self.block_cache.clone();
         let cpu = self.cpu.clone();
         let source = Arc::clone(&self.source_id);
         let redact_errors = self.redact_transport_errors;

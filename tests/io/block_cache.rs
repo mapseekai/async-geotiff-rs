@@ -11,13 +11,7 @@ use tokio::sync::oneshot;
 mod fixtures;
 
 fn block_key() -> BlockKey {
-    BlockKey {
-        source: "uint16.tif".into(),
-        level: 0,
-        kind: BlockKind::Data,
-        tx: 0,
-        ty: 0,
-    }
+    BlockKey::new("uint16.tif", 0, BlockKind::Data, (0, 0))
 }
 
 #[tokio::test]

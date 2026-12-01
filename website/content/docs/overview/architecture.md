@@ -58,7 +58,7 @@ flowchart LR
 
 Tokio drives asynchronous metadata and byte-range I/O. Decode, stitch, warp,
 reduction, render, and encode jobs run through `spawn_blocking` behind a
-semaphore. Applications can inject one `Arc<BlockCache>` across single-COG and
+semaphore. Applications can inject one `BlockCache` across single-COG and
 mosaic readers to avoid multiplying decoded-cache budgets. They can also inject
 one `CpuLimiter` across non-mosaic `CogReader`/`Tiler` instances. Current
 `MosaicTiler` uses its own internal limiter and cannot join that permit budget,

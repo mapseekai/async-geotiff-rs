@@ -254,15 +254,13 @@ impl MosaicSource for StacSource {
                 .ok_or_else(|| AgError::ResourceLimit("stac plan estimate overflow".into()))?,
         )?;
         let job_work = plan_work.clone();
-        let coord_request = request
-            .clone()
-            .map(|r| r.with_work_reservation(plan_work.clone()));
+        let coord_request = request.clone();
         let collections = self.collections.clone();
         let permit = options.cpu_limiter.acquire().await?;
         let body = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _work = job_work;
-            RequestContext::run_blocking(coord_request, || {
+            RequestContext::run_blocking(coord_request.as_ref(), || {
                 let tms = Tms::cached(coord.tms)?;
                 let tile_bbox = tms.tile_bbox(coord.z, coord.x, coord.y)?;
                 let mut corners = [
@@ -387,10 +385,7 @@ impl MosaicSource for StacSource {
                     .ok_or_else(|| AgError::ResourceLimit("stac parse estimate overflow".into()))?,
             )?;
             let permit = options.cpu_limiter.acquire().await?;
-            let parse_request = request.clone().map(|r| {
-                r.with_work_reservation(response_work.clone())
-                    .with_work_reservation(parse_work.clone())
-            });
+            let parse_request = request.clone();
             let asset_key = self.asset_key.clone();
             let origin = self.api_url.clone();
             let page_options = options.clone();
@@ -398,7 +393,7 @@ impl MosaicSource for StacSource {
                 let _permit = permit;
                 let _response_work = response_work;
                 let _parse_work = parse_work;
-                RequestContext::run_blocking(parse_request.clone(), || {
+                RequestContext::run_blocking(parse_request.as_ref(), || {
                     let page: Page<'_> = serde_json::from_slice(&bytes)
                         .map_err(|e| AgError::Mosaic(format!("stac parse: {e}")))?;
                     for item in page.features {

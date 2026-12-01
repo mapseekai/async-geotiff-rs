@@ -6,8 +6,8 @@ weight: 30
 
 ## 共享一个缓存 {#cache}
 
-解码块缓存的默认预算是 512 MiB。拥有多个 reader 的服务应把同一个
-`Arc<BlockCache>` 注入全部 reader 和 mosaic，并为每个不同 COG 使用稳定的源 ID，
+解码块缓存的默认预算是 512 MiB。拥有多个 reader 的服务可以克隆同一个
+`BlockCache` 句柄，分别传给各个 reader 和 mosaic，并为每个不同 COG 使用稳定的源 ID，
 避免缓存键冲突。
 
 这个预算只覆盖缓存中常驻的解码块，不等于进程总 RSS。飞行中的压缩字节、解码和

@@ -1,6 +1,6 @@
 //! Shared decoded-block cache.
 //!
-//! A single `BlockCache` can be shared across multiple readers via `Arc<BlockCache>`.
+//! Clone a `BlockCache` handle to share the cache across readers.
 //! It caches decoded `async_tiff::Array` tiles under a configurable byte budget
 //! using moka's TinyLFU policy.
 
@@ -98,8 +98,7 @@ pub enum BlockKind {
 /// Cache key identifying a single decoded TIFF block.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BlockKey {
-    /// Source URL / path of the COG.
-    pub source: Arc<str>,
+    pub(super) source: Arc<str>,
     /// Overview level index (0 = full resolution).
     pub level: u32,
     /// Data or mask.
@@ -108,6 +107,24 @@ pub struct BlockKey {
     pub tx: u32,
     /// Tile row index.
     pub ty: u32,
+}
+
+impl BlockKey {
+    /// Identify a block by source, overview level, kind, and tile column and row.
+    pub fn new(source: &str, level: u32, kind: BlockKind, (tx, ty): (u32, u32)) -> Self {
+        Self {
+            source: Arc::from(source),
+            level,
+            kind,
+            tx,
+            ty,
+        }
+    }
+
+    /// The source identifier used to distinguish blocks from different datasets.
+    pub fn source(&self) -> &str {
+        &self.source
+    }
 }
 
 // ── DecodedBlock ────────────────────────────────────────────────────────────
@@ -171,8 +188,7 @@ struct Counters {
 /// cache occupancy. Poll this periodically and export to your metrics backend
 /// (e.g. OpenTelemetry gauges/counters):
 /// - hit ratio = `hits / (hits + misses)`,
-/// - decode-saving = `1 - decoded / misses`,
-/// - fetch amplification = `fetched / decoded` (1.0 = no duplicate fetches),
+/// - `fetched` counts requested blocks and `decoded` counts successful initializations,
 /// - `resident_bytes` vs the configured budget = memory pressure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockCacheStats {
@@ -182,7 +198,7 @@ pub struct BlockCacheStats {
     pub misses: u64,
     /// Blocks decoded (single-flighted; ~= unique cold blocks).
     pub decoded: u64,
-    /// Blocks fetched from the object store.
+    /// Blocks requested from the object store, including failed fetches.
     pub fetched: u64,
     /// Current number of cached blocks (eventually consistent).
     pub entries: u64,
@@ -284,8 +300,7 @@ impl BlockCache {
         }
     }
 
-    /// Record that `block_count` blocks were fetched from the object store. Called by the
-    /// reader after a coalesced fetch of cache misses.
+    /// Count the blocks in an outgoing fetch.
     pub(crate) fn record_fetched(&self, block_count: u64) {
         self.counters
             .fetched
@@ -306,7 +321,7 @@ impl BlockCache {
     ) -> Result<Arc<DecodedBlock>, Arc<AgError>> {
         // The init future runs only on a miss (moka single-flights it), so
         // counting here counts actual decodes, deduped across concurrent races.
-        let counters = Arc::clone(&self.counters);
+        let counters = self.counters.as_ref();
         self.inner
             .try_get_with(key, async move {
                 let v = init.await.map(Arc::new);
@@ -388,13 +403,7 @@ mod tests {
     }
 
     fn make_key(source: &str) -> BlockKey {
-        BlockKey {
-            source: Arc::from(source),
-            level: 0,
-            kind: BlockKind::Data,
-            tx: 0,
-            ty: 0,
-        }
+        BlockKey::new(source, 0, BlockKind::Data, (0, 0))
     }
 
     fn default_cache() -> BlockCache {

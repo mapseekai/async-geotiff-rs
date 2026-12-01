@@ -412,7 +412,7 @@ mod tests {
                                     let (entered_tx, release_rx) =
                                         signals.lock().unwrap().take().unwrap();
                                     tokio::task::spawn_blocking(move || {
-                                        RequestContext::run_blocking(Some(request), || {
+                                        RequestContext::run_blocking(Some(&request), || {
                                             entered_tx.send(()).unwrap();
                                             release_rx
                                                 .recv_timeout(Duration::from_secs(3))

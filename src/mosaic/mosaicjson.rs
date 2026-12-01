@@ -327,7 +327,7 @@ impl MosaicSource for MosaicJsonSource {
         let request = crate::request::RequestContext::current();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            crate::request::RequestContext::run_blocking(request.clone(), || {
+            crate::request::RequestContext::run_blocking(request.as_ref(), || {
                 let mut discovery = AssetDiscovery::new(options.clone());
                 let mut add = |urls: &[String]| -> AgResult<()> {
                     for url in urls {

@@ -52,7 +52,7 @@ flowchart LR
 ## 并发模型 {#concurrency}
 
 Tokio 负责异步元数据与字节范围 I/O。解码、拼接、重投影、镶嵌归并、渲染和编码
-通过受信号量限制的 `spawn_blocking` 运行。应用可以把一个 `Arc<BlockCache>` 注入
+通过受信号量限制的 `spawn_blocking` 运行。应用可以把一个 `BlockCache` 注入
 单 COG 与 mosaic reader，避免解码缓存预算倍增；也可以在非 mosaic 的
 `CogReader`/`Tiler` 之间注入同一个 `CpuLimiter`。当前 `MosaicTiler` 使用自己的内部
 limiter，无法加入该 permit 预算，因此混合流量没有自动的进程级 CPU 上限。

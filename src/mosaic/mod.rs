@@ -100,7 +100,7 @@ pub struct MosaicTiler<S: MosaicSource> {
 pub struct MosaicTilerBuilder<S: MosaicSource> {
     source: S,
     config: MosaicConfig,
-    block_cache: Option<Arc<BlockCache>>,
+    block_cache: Option<BlockCache>,
     backend: Backend,
     http_policy: Option<HttpAccessPolicy>,
     request_limiter: Option<RequestLimiter>,
@@ -116,10 +116,10 @@ impl<S: MosaicSource> MosaicTilerBuilder<S> {
 
     /// Use a caller-supplied [`BlockCache`] for decoded blocks.
     ///
-    /// Pass the same cache to other readers to share its capacity for resident
+    /// Clone the cache for other readers to share its capacity for resident
     /// decoded blocks. Use [`BlockCache::stats`] to monitor the cache.
     /// Active work uses a separate [`crate::work_budget::WorkBudget`].
-    pub fn block_cache(mut self, block_cache: Arc<BlockCache>) -> Self {
+    pub fn block_cache(mut self, block_cache: BlockCache) -> Self {
         self.block_cache = Some(block_cache);
         self
     }
@@ -224,7 +224,7 @@ impl<S: MosaicSource> MosaicTiler<S> {
         since = "0.0.9",
         note = "use `MosaicTiler::builder(source).block_cache(cache).build()`"
     )]
-    pub fn with_block_cache(source: S, block_cache: Arc<BlockCache>) -> Self {
+    pub fn with_block_cache(source: S, block_cache: BlockCache) -> Self {
         Self::builder(source).block_cache(block_cache).build()
     }
 
@@ -262,7 +262,7 @@ impl<S: MosaicSource> MosaicTiler<S> {
     pub fn with_object_store_and_block_cache(
         source: S,
         store: Arc<dyn object_store::ObjectStore>,
-        block_cache: Arc<BlockCache>,
+        block_cache: BlockCache,
     ) -> Self {
         Self::builder(source)
             .backend(Backend::Store(store))
@@ -272,7 +272,7 @@ impl<S: MosaicSource> MosaicTiler<S> {
 
     /// The shared block cache backing this mosaic's reader pool — poll
     /// [`BlockCache::stats`] on it for metrics.
-    pub fn block_cache(&self) -> Arc<BlockCache> {
+    pub fn block_cache(&self) -> &BlockCache {
         self.pool.block_cache()
     }
 
@@ -302,7 +302,7 @@ impl<S: MosaicSource> MosaicTiler<S> {
             .run(self.config.request_timeout, options, |context| async move {
                 self.work_budget
                     .run_request(&context, |attempt| async move {
-                        self.tile_in_request(coord, style, &attempt).await
+                        self.tile_in_request(coord, style, attempt).await
                     })
                     .await
             })
@@ -313,7 +313,7 @@ impl<S: MosaicSource> MosaicTiler<S> {
         &self,
         coord: TileCoord,
         style: &TileStyle,
-        context: &RequestContext,
+        mut context: RequestContext,
     ) -> AgResult<Option<Bytes>> {
         crate::tms::Tms::cached(coord.tms)?.validate_tile(coord.z, coord.x, coord.y)?;
         let mosaic = style.raster.mosaic.as_ref().ok_or_else(|| {
@@ -324,7 +324,6 @@ impl<S: MosaicSource> MosaicTiler<S> {
         })?;
         let selection = mosaic.selection();
         let raster_rank = mosaic.rank_channel_index;
-        let mut context = context.clone();
         context.check()?;
         let compiled = compile_cached(style).await?;
         if self.config.chunk_size == 0 {
@@ -335,7 +334,7 @@ impl<S: MosaicSource> MosaicTiler<S> {
         let discovery_options = DiscoveryOptions {
             max_assets: self.config.max_assets_per_tile,
             work_budget: self.work_budget.clone(),
-            cpu_limiter: self.pool.cpu_limiter(),
+            cpu_limiter: self.pool.cpu_limiter().clone(),
             ..DiscoveryOptions::default()
         };
         let discovered = self
@@ -378,13 +377,13 @@ impl<S: MosaicSource> MosaicTiler<S> {
                 style,
                 &readers,
                 true,
-                &self.pool.cpu_limiter(),
+                self.pool.cpu_limiter(),
                 &self.work_budget,
                 &context,
             )
             .await?
         } else {
-            compiled.raster.clone()
+            compiled.raster
         };
         let mut retained_bytes = 0usize;
         // First usually needs only one STAC scene. Check coverage before opening
@@ -394,10 +393,12 @@ impl<S: MosaicSource> MosaicTiler<S> {
         } else {
             self.config.chunk_size
         };
+        // Asset jobs don't retain the buffers accumulated by the reducer.
+        let asset_request = context.clone();
         for chunk in assets.chunks(chunk_size) {
             context.check()?;
             let asset_futures = chunk.iter().map(|asset| {
-                let context = &context;
+                let context = &asset_request;
                 async move {
                     context.check()?;
                     let reader = self.pool.get_or_open(&asset.url, &asset.source_id).await?;
@@ -419,10 +420,10 @@ impl<S: MosaicSource> MosaicTiler<S> {
                             AgError::ResourceLimit("mosaic working-set estimate overflow".into())
                         })?;
                     let reservation = self.work_budget.try_reserve(asset_work_bytes)?;
-                    let asset_context = context.with_work_reservation(reservation.clone());
+                    let asset_context = context.clone().with_work_reservation(reservation.clone());
                     let tiler = Tiler::new(reader);
                     let img = tiler
-                        .warp_tile_in_request(coord, style, &asset_context)
+                        .warp_tile_in_request(coord, style, asset_context)
                         .await?;
                     Ok::<_, AgError>((img, reservation))
                 }
@@ -430,7 +431,7 @@ impl<S: MosaicSource> MosaicTiler<S> {
             let results = futures::future::try_join_all(asset_futures).await?;
 
             // Propagate failures: partial output is not a successful tile.
-            let mut images: Vec<Arc<ImageData>> = Vec::with_capacity(chunk.len());
+            let mut images: Vec<ImageData> = Vec::with_capacity(chunk.len());
             let mut chunk_work = Vec::with_capacity(chunk.len());
             context.check()?;
             for (maybe_image, reservation) in results {
@@ -473,26 +474,23 @@ impl<S: MosaicSource> MosaicTiler<S> {
                 // tokio worker nor escapes the mosaic's CPU budget. The reducer
                 // moves in and back out so it accumulates across chunks.
                 let permit = self.pool.cpu_limiter().acquire().await?;
-                let taken = reducer.take();
-                let request_context = context.clone();
-                reducer = tokio::task::spawn_blocking(move || {
+                (reducer, context) = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
                     let _chunk_work = chunk_work;
-                    request_context.check()?;
-                    let mut reducer = taken;
+                    context.check()?;
                     for image in images {
-                        request_context.check()?;
+                        context.check()?;
                         match reducer.as_mut() {
-                            Some(reducer) => reducer.feed(&image)?,
+                            Some(reducer) => reducer.feed(image)?,
                             None => {
                                 reducer = Some(
                                     Reducer::with_rank_channel(selection, raster_rank)
-                                        .feed(&image)?,
+                                        .feed(image)?,
                                 );
                             }
                         }
                     }
-                    Ok::<_, AgError>(reducer)
+                    Ok::<_, AgError>((reducer, context))
                 })
                 .await
                 .map_err(|e| AgError::Mosaic(format!("reduce join: {e}")))??;
@@ -511,12 +509,11 @@ impl<S: MosaicSource> MosaicTiler<S> {
         // per-asset reads/warps used, so it doesn't add an unbounded blocking
         // job on top of the mosaic's CPU budget.
         let permit = self.pool.cpu_limiter().acquire().await?;
-        let request_context = context.clone();
         let tile_bytes = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            request_context.check()?;
+            context.check()?;
             let image = reducer.finish();
-            request_context.check()?;
+            context.check()?;
             raster.render_mosaic(&image, compiled.format)
         })
         .await
@@ -921,16 +918,34 @@ mod tests {
             .is_err());
     }
 
-    #[test]
-    fn injected_block_cache_is_shared() {
+    #[tokio::test]
+    async fn injected_block_cache_is_shared() {
         use crate::io::BlockCacheConfig;
-        let cache = Arc::new(BlockCache::new(BlockCacheConfig::default()));
-        let m = MosaicTiler::builder(NoAssets)
-            .block_cache(Arc::clone(&cache))
-            .build();
-        assert!(
-            Arc::ptr_eq(&m.block_cache(), &cache),
-            "builder block_cache must use the injected cache"
-        );
+        let cache = BlockCache::new(BlockCacheConfig::default());
+        let store = Arc::new(LocalFileSystem::new_with_prefix(".").unwrap());
+        let mosaic = MosaicTiler::builder(OneKey {
+            key: "tests/fixtures/rgb_nodata.tif".into(),
+        })
+        .backend(Backend::Store(store))
+        .block_cache(cache.clone())
+        .build();
+        let coord = TileCoord {
+            tms: crate::tms::TileMatrixSet::WorldCrs84Quad,
+            z: 10,
+            x: 1081,
+            y: 398,
+        };
+        let style = mosaic_style(PixelSelection::First, &TileStyle::default());
+
+        assert!(mosaic.tile(coord, &style).await.unwrap().is_some());
+        let cold = cache.stats();
+        assert!(cold.fetched > 0);
+        assert_eq!(mosaic.block_cache().stats().fetched, cold.fetched);
+
+        assert!(mosaic.tile(coord, &style).await.unwrap().is_some());
+        let warm = mosaic.block_cache().stats();
+        assert_eq!(warm.fetched, cold.fetched);
+        assert!(warm.hits > cold.hits);
+        assert_eq!(cache.stats().hits, warm.hits);
     }
 }

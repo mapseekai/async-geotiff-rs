@@ -87,24 +87,27 @@ Raster Style 统计不使用这些嵌入式直方图。
 处理多个 COG 时，请创建一个块缓存，并为每个 reader 指定稳定且互不相同的源 ID：
 
 ```rust
-use std::sync::Arc;
+use async_geotiff::io::{BlockCache, BlockCacheConfig, CogReader};
 
-use async_geotiff::io::{BlockCache, CacheConfig, CogReader};
-
-let cache = Arc::new(BlockCache::new(CacheConfig::default()));
+let cache = BlockCache::new(BlockCacheConfig::default());
 
 let first = CogReader::builder()
     .source_id("scene-a")
-    .block_cache(Arc::clone(&cache))
+    .block_cache(cache.clone())
     .open_http("https://example.com/a.tif")
     .await?;
 
 let second = CogReader::builder()
     .source_id("scene-b")
-    .block_cache(Arc::clone(&cache))
+    .block_cache(cache)
     .open_http("https://example.com/b.tif")
     .await?;
 ```
+
+`CogReader::read_window` 返回独占的 `ImageData`。
+`Tiler::warp_tile` 返回 `Option<ImageData>`。源读取窗口为空或瓦片落在投影有效域外时返回 `None`。
+有效窗口可以返回影像，即使其掩膜中的所有像素都无效。
+调用方可以直接把像素和掩膜移入下一步处理。
 
 共享同一缓存的 reader 共用默认 512 MiB 的驻留解码块容量。源 ID 是缓存键的一部分，
 只有同一个逻辑 COG 才应复用该 ID。

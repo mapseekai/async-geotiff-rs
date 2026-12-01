@@ -73,11 +73,21 @@ async fn compile_cache_separates_protocol_options() {
     let compiled_b = async_geotiff::style::tile_style::compile_cached(&style_b)
         .await
         .unwrap();
-    assert!(!std::sync::Arc::ptr_eq(&compiled_a, &compiled_b));
     let cached_a = async_geotiff::style::tile_style::compile_cached(&style_a)
         .await
         .unwrap();
-    assert!(std::sync::Arc::ptr_eq(&compiled_a, &cached_a));
+    assert_eq!(
+        raster::rendered_pixels(&compiled_a, &[42.]),
+        [42, 42, 42, 255]
+    );
+    assert_eq!(
+        raster::rendered_pixels(&compiled_b, &[42.]),
+        [42, 42, 42, 128]
+    );
+    assert_eq!(
+        raster::rendered_pixels(&cached_a, &[42.]),
+        [42, 42, 42, 255]
+    );
 }
 
 #[test]

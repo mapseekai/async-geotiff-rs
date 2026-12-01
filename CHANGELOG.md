@@ -18,6 +18,13 @@ called out explicitly under a **⚠️ BREAKING** marker.
 - Parse MosaicJSON source text with `json.parse::<MosaicJsonSource>()` or
   the standard `FromStr` trait. The inherent `MosaicJsonSource::from_str`
   method has been removed.
+- `CogReader::read_window` returns an owned `ImageData`. `Tiler::warp_tile`
+  and `warp_tile_with_options` return `Option<ImageData>`. `compile_cached`
+  returns a cheaply cloneable `CompiledTileStyle`.
+- Pass `BlockCache` directly to reader and mosaic builders. Clone the handle
+  to share one cache across readers. `MosaicTiler::block_cache`,
+  `CogReader::cpu_limiter` and `CogReader::work_budget` return references.
+  Construct block keys with `BlockKey::new` and read the source ID with `source()`.
 
 ### Fixed
 

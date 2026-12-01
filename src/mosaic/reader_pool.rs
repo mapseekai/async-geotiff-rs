@@ -70,7 +70,7 @@ pub struct ReaderPool {
     namespace: u64,
     read_limiter: Arc<tokio::sync::Semaphore>,
     cache: moka::future::Cache<(String, String), Arc<CogReader>>,
-    block_cache: Arc<BlockCache>,
+    block_cache: BlockCache,
     /// One CPU-job limiter shared by every reader the pool opens, so the whole
     /// mosaic (all assets + their tilers + the final composite render) is bound
     /// to a single CPU budget instead of N independent per-reader semaphores.
@@ -88,7 +88,7 @@ pub struct ReaderPool {
 pub struct ReaderPoolBuilder {
     work_budget: crate::work_budget::WorkBudget,
     capacity: u64,
-    block_cache: Option<Arc<BlockCache>>,
+    block_cache: Option<BlockCache>,
     backend: Backend,
     http_policy: HttpAccessPolicy,
 }
@@ -104,7 +104,7 @@ impl ReaderPoolBuilder {
     /// blocks live in (and are bounded by) the same cache the caller can
     /// observe via [`BlockCache::stats`] and share with other readers
     /// (entries remain isolated by pool namespace).
-    pub fn block_cache(mut self, block_cache: Arc<BlockCache>) -> Self {
+    pub fn block_cache(mut self, block_cache: BlockCache) -> Self {
         self.block_cache = Some(block_cache);
         self
     }
@@ -135,7 +135,7 @@ impl ReaderPoolBuilder {
             cache: moka::future::Cache::new(self.capacity),
             block_cache: self
                 .block_cache
-                .unwrap_or_else(|| Arc::new(BlockCache::new(BlockCacheConfig::default()))),
+                .unwrap_or_else(|| BlockCache::new(BlockCacheConfig::default())),
             cpu: CpuLimiter::default(),
             backend: self.backend,
             http_policy: self.http_policy,
@@ -155,15 +155,15 @@ impl ReaderPool {
         }
     }
 
-    /// The shared block cache backing this pool (clone of the `Arc`).
-    pub fn block_cache(&self) -> Arc<BlockCache> {
-        Arc::clone(&self.block_cache)
+    /// The shared block cache backing this pool.
+    pub fn block_cache(&self) -> &BlockCache {
+        &self.block_cache
     }
 
     /// The shared CPU-job limiter backing every reader in this pool. The mosaic
     /// final render acquires from it too, so all CPU work shares one budget.
-    pub fn cpu_limiter(&self) -> CpuLimiter {
-        self.cpu.clone()
+    pub fn cpu_limiter(&self) -> &CpuLimiter {
+        &self.cpu
     }
 
     /// Forget the cached reader so the next open discovers a fresh validator.
@@ -189,36 +189,28 @@ impl ReaderPool {
         if let Some(reader) = self.cache.get(&cache_key).await {
             return Ok(reader);
         }
-        let key_owned = key.to_string();
-        let scoped_source_id = format!(
-            "pool:{}:{}:{}:{}",
-            self.namespace,
-            source_id.len(),
-            source_id,
-            key
-        );
-        let read_limiter = self.read_limiter.clone();
-        let work_budget = self.work_budget.clone();
-        let block_cache = Arc::clone(&self.block_cache);
-        let cpu = self.cpu.clone();
-        let backend = self.backend.clone();
-        let http_policy = self.http_policy.clone();
         self.cache
-            .try_get_with(cache_key, async move {
+            .try_get_with(cache_key, async {
                 let config = ReaderConfig {
-                    work_budget,
-                    redact_transport_errors: matches!(backend, Backend::Http),
-                    source_id: scoped_source_id,
-                    block_cache,
-                    cpu_limiter: Some(cpu),
-                    read_limiter: Some(read_limiter),
+                    work_budget: self.work_budget.clone(),
+                    redact_transport_errors: matches!(self.backend, Backend::Http),
+                    source_id: format!(
+                        "pool:{}:{}:{source_id}:{key}",
+                        self.namespace,
+                        source_id.len()
+                    ),
+                    block_cache: self.block_cache.clone(),
+                    cpu_limiter: Some(self.cpu.clone()),
+                    read_limiter: Some(self.read_limiter.clone()),
                     ..ReaderConfig::default()
                 };
                 let builder = CogReader::builder().reader_config(config);
-                let reader = match backend {
-                    Backend::Store(store) => builder.open_object_store(store, &key_owned).await?,
+                let reader = match &self.backend {
+                    Backend::Store(store) => {
+                        builder.open_object_store(Arc::clone(store), key).await?
+                    }
                     Backend::Http => {
-                        let store = checked_http_store(&key_owned, &http_policy).await?;
+                        let store = checked_http_store(key, &self.http_policy).await?;
                         // Complete URL, including encoded path and credentials,
                         // is the store base; no path reconstruction is needed.
                         builder.open_object_store(store, "").await.map_err(|e| {
@@ -407,6 +399,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_open_can_retry_and_concurrent_opens_share_the_reader() {
+        use object_store::{limit::LimitStore, memory::InMemory, path::Path, ObjectStoreExt};
+        use std::pin::pin;
+
+        let store = Arc::new(LimitStore::new(InMemory::new(), 1));
+        let pool = ReaderPool::builder(1)
+            .backend(Backend::Store(store.clone()))
+            .build();
+        let path = Path::from("asset.tif");
+        let open = || pool.get_or_open(path.as_ref(), "version");
+        assert!(matches!(open().await, Err(AgError::Mosaic(_))));
+        let bytes =
+            bytes::Bytes::from_static(include_bytes!("../../tests/fixtures/rgb_nodata.tif"));
+        store.put(&path, bytes.into()).await.unwrap();
+
+        // An unread body holds the only store permit so both opens remain pending.
+        let body = store.get(&path).await.unwrap();
+        let mut first = pin!(open());
+        let mut second = pin!(open());
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        assert!(futures::poll!(second.as_mut()).is_pending());
+        drop(body);
+
+        let (first, second) = tokio::try_join!(first, second).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(Arc::ptr_eq(&first, &open().await.unwrap()));
+    }
+
+    #[tokio::test]
     async fn redirect_cannot_escape_validated_host() {
         use axum::{response::Redirect, routing::get, Router};
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -450,7 +471,7 @@ mod tests {
 
     #[tokio::test]
     async fn shared_cache_isolates_independent_pools() {
-        let cache = Arc::new(BlockCache::new(BlockCacheConfig::default()));
+        let cache = BlockCache::new(BlockCacheConfig::default());
         let store = Arc::new(object_store::local::LocalFileSystem::new_with_prefix(".").unwrap());
         for _ in 0..2 {
             let pool = ReaderPool::builder(1)

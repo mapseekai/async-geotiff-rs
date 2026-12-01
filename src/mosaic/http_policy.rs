@@ -264,7 +264,7 @@ async fn resolve_bounded(
             // A timed-out OS resolver cannot be stopped. Keep its capacity
             // owned by the blocking job until it really returns.
             let _permit = permit;
-            crate::request::RequestContext::run_blocking(request, resolve)
+            crate::request::RequestContext::run_blocking(request.as_ref(), resolve)
         })
         .await
         .map_err(|_| AgError::Mosaic("DNS resolver task failed".into()))?

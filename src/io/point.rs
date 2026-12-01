@@ -1,7 +1,5 @@
 //! `CogReader::point` — sample full-resolution pixel value(s) at a coordinate.
 
-use std::sync::Arc;
-
 use crate::bounds::GeoTransform;
 use crate::crs::Crs;
 use crate::error::{AgError, AgResult};
@@ -124,7 +122,7 @@ impl CogReader {
             let request = crate::request::RequestContext::current();
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                crate::request::RequestContext::run_blocking(request, || {
+                crate::request::RequestContext::run_blocking(request.as_ref(), || {
                     coord_to_pixel(x, y, &coord_crs, &src_crs, transform, width, height)
                 })
             })
@@ -137,8 +135,8 @@ impl CogReader {
         };
 
         // Read the 1x1 window at full resolution.
-        let image: Arc<crate::pixel::ImageData> = self.read_window(0, col, row, 1, 1).await?;
-        let pixels = image.pixels.to_f64(); // (bands, 1, 1)
+        let image = self.read_window(0, col, row, 1, 1).await?;
+        let pixels = image.pixels.into_f64(); // (bands, 1, 1)
         let decoded_band_count = pixels.shape()[0];
 
         let mut values = Vec::with_capacity(selected_indices.len());
@@ -193,7 +191,9 @@ mod tests {
     async fn point_projection_obeys_cpu_budget_and_queued_cancellation() {
         use crate::request::{RequestLimiter, RequestOptions};
         use std::time::Duration;
-        let store = Arc::new(object_store::local::LocalFileSystem::new_with_prefix(".").unwrap());
+        let store = std::sync::Arc::new(
+            object_store::local::LocalFileSystem::new_with_prefix(".").unwrap(),
+        );
         let cpu = crate::CpuLimiter::new(1);
         let reader = CogReader::builder()
             .cpu_limiter(cpu.clone())

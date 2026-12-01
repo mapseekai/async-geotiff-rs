@@ -71,7 +71,7 @@ for a complete application, point queries and source consistency.
 HTTP serving lives only in `examples/serve.rs`; the library itself does not
 require axum. Downstream applications can use `CogReader`, `Tiler`, or
 `MosaicTiler` directly to read COGs and produce tiles. When reading multiple
-sources, reuse one `Arc<BlockCache>` and give each reader a distinct
+sources, clone a single `BlockCache` handle and give each reader a distinct
 `source_id` so all sources share one budget for cached decoded blocks.
 
 ## Optional STAC demo
@@ -192,7 +192,6 @@ src/
   io/
     cog.rs            CogReader open/metadata/block-fetch orchestration
     block_cache.rs    shared decoded-block cache (BlockKey/BlockCache, one budget)
-    cache.rs          CacheConfig (block-cache byte budget + optional TTL)
     decode.rs         semaphore-limited single-block decode spawn_blocking helper
     window.rs         source tile-range and stitch helpers
   warp/               Projector + Resampling + coarse-grid warp
@@ -219,7 +218,7 @@ to tune decode concurrency, and `Tiler::with_config` with
 `async_geotiff::tiler::TilerConfig` to tune warp/render concurrency. Defaults
 use the host's available parallelism and clamp zero to one permit.
 
-The shared `Arc<BlockCache>` accounts for resident decoded blocks against a
+The shared `BlockCache` accounts for resident decoded blocks against a
 capacity of **512 MiB** by default. Set the same `ReaderConfig::block_cache` and
 a distinct `ReaderConfig::source_id` for each reader to share that capacity.
 `MosaicTiler` shares the cache through its `ReaderPool`. The separate
@@ -267,13 +266,13 @@ tracing_subscriber::registry()
     .init();
 ```
 
-**Cache metrics → gauges/counters.** You construct the shared `Arc<BlockCache>`,
+**Cache metrics → gauges/counters.** You construct the shared `BlockCache`,
 so poll `BlockCache::stats()` periodically and feed it to your metrics backend:
 
 ```rust
 let s = block_cache.stats(); // BlockCacheStats { hits, misses, decoded, fetched, entries, resident_bytes }
 // hit ratio        = hits / (hits + misses)
-// fetch amplification = fetched / decoded   (1.0 = no duplicate cold fetches)
+// fetched counts blocks requested; decoded counts successful initializations
 // memory pressure  = resident_bytes / configured budget
 ```
 

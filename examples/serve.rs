@@ -21,7 +21,8 @@ use async_geotiff::mosaic::StacSource;
 use async_geotiff::mosaic::{HttpAccessPolicy, MosaicJsonSource, MosaicTiler};
 use async_geotiff::tiler::{Tiler, TilerConfig};
 use axum::http::header;
-use axum::{response::Html, routing::get};
+use axum::{response::Html, routing::get, Router};
+use bytes::Bytes;
 
 #[path = "serve/server.rs"]
 mod server;
@@ -135,7 +136,7 @@ impl ServerRuntimeConfig {
         })
     }
 
-    fn reader_config(&self, source_id: String, block_cache: Arc<BlockCache>) -> ReaderConfig {
+    fn reader_config(&self, source_id: String, block_cache: BlockCache) -> ReaderConfig {
         let mut cfg = ReaderConfig::default();
         cfg.source_id = source_id;
         cfg.block_cache = block_cache;
@@ -242,10 +243,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = ServerRuntimeConfig::from_env()?;
     #[cfg(feature = "stac")]
     let stac_demo = StacDemoConfig::from_env()?;
-    let block_cache = Arc::new(BlockCache::new(runtime.block_cache));
+    let block_cache = BlockCache::new(runtime.block_cache);
 
     let (default_tiler, view) = if let Some(cog_url) = url.as_deref() {
-        let reader_config = runtime.reader_config(cog_url.to_string(), Arc::clone(&block_cache));
+        let reader_config = runtime.reader_config(cog_url.to_string(), block_cache.clone());
         let reader = CogReader::builder()
             .reader_config(reader_config)
             .open_http(cog_url)
@@ -256,10 +257,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             zoom: 2.0,
         });
         (
-            Some(Arc::new(Tiler::with_config(
-                Arc::new(reader),
-                runtime.tiler_config(),
-            ))),
+            Some(Tiler::with_config(Arc::new(reader), runtime.tiler_config())),
             default_view,
         )
     } else {
@@ -275,13 +273,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let bind_addr = bind_addr()?;
     let http_base = local_http_base(bind_addr);
-    // Optional mosaic: ASYNC_GEOTIFF_MOSAIC=<path to a MosaicJSON file>.
     let mut state = server::AppState::new(
-        default_tiler,
         Some(data_dir),
         datasets,
         http_base.clone(),
-        Arc::clone(&block_cache),
+        block_cache.clone(),
     )
     .with_runtime_tuning(
         runtime.reader.max_decode_tasks,
@@ -293,16 +289,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         runtime.tiler.max_in_flight_requests,
         runtime.tiler.request_timeout,
     );
+    if let Some(tiler) = default_tiler {
+        state = state.with_default_tiler(tiler);
+    }
     let mut mosaic_loaded = false;
     if let Ok(path) = std::env::var("ASYNC_GEOTIFF_MOSAIC") {
         let json = std::fs::read_to_string(&path)?;
         let source: MosaicJsonSource = json.parse()?;
         // Mosaic assets use the same capacity for cached decoded blocks.
         let mosaic = MosaicTiler::builder(source)
-            .block_cache(Arc::clone(&block_cache))
+            .block_cache(block_cache.clone())
             .http_policy(demo_http_policy(&http_base))
             .build();
-        state = state.with_mosaic(Arc::new(mosaic));
+        state = state.with_mosaic(mosaic);
         mosaic_loaded = true;
         println!("Mosaic loaded from {path}");
     }
@@ -315,35 +314,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let source = StacSource::new(&stac.api_url, vec![stac.collection], stac.asset_key)?;
         let mosaic = MosaicTiler::builder(source)
-            .block_cache(Arc::clone(&block_cache))
+            .block_cache(block_cache.clone())
             .http_policy(demo_http_policy(&http_base))
             .build();
-        state = state.with_stac_mosaic(Arc::new(mosaic));
+        state = state.with_stac_mosaic(mosaic);
         mosaic_loaded = true;
         println!("STAC mosaic loaded from {}", stac.api_url);
     }
-    let viewer_html = Arc::new(maplibre_viewer_html(view, mosaic_loaded));
-    let app = server::router(state)
-        .route(
-            "/",
-            get({
-                let viewer_html = viewer_html.clone();
-                move || {
-                    let viewer_html = viewer_html.clone();
-                    async move { Html((*viewer_html).clone()) }
-                }
-            }),
-        )
-        .route(
-            "/maplibre",
-            get({
-                let viewer_html = viewer_html.clone();
-                move || {
-                    let viewer_html = viewer_html.clone();
-                    async move { Html((*viewer_html).clone()) }
-                }
-            }),
-        )
+    let app = route_maplibre_viewer(server::router(Arc::new(state)), view, mosaic_loaded)
         .route(
             "/openlayers",
             get(|| async { Html(include_str!("openlayers.html")) }),
@@ -409,6 +387,15 @@ struct DefaultView {
     zoom: f64,
 }
 
+fn route_maplibre_viewer(app: Router, view: DefaultView, default_mosaic: bool) -> Router {
+    let html = Html(Bytes::from(maplibre_viewer_html(view, default_mosaic)));
+    let viewer = get(move || {
+        let html = html.clone();
+        async move { html }
+    });
+    app.route("/", viewer.clone()).route("/maplibre", viewer)
+}
+
 fn maplibre_viewer_html(view: DefaultView, default_mosaic: bool) -> String {
     include_str!("maplibre.html")
         .replace(
@@ -464,12 +451,9 @@ mod tests {
     #[cfg(feature = "stac")]
     use axum::routing::post;
     #[cfg(feature = "stac")]
-    use axum::Router;
-    #[cfg(feature = "stac")]
     use object_store::local::LocalFileSystem;
     #[cfg(feature = "stac")]
     use serde_json::{json, Value};
-    #[cfg(feature = "stac")]
     use tokio::task::JoinHandle;
 
     fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl FnMut(&str) -> Option<String> + 'a {
@@ -572,17 +556,33 @@ mod tests {
         assert!(view.zoom > 2.0);
     }
 
-    #[test]
-    fn maplibre_viewer_uses_the_configured_source_mode() {
+    #[tokio::test]
+    async fn maplibre_viewer_routes_return_the_configured_html() {
         let view = DefaultView {
             center_lon: 0.0,
             center_lat: 0.0,
             zoom: 2.0,
         };
-        assert!(maplibre_viewer_html(view, true).contains("const SERVER_DEFAULT_MODE = \"mosaic\""));
-        assert!(
-            maplibre_viewer_html(view, false).contains("const SERVER_DEFAULT_MODE = \"single\"")
-        );
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (default_mosaic, mode) in [(true, "mosaic"), (false, "single")] {
+            let expected = maplibre_viewer_html(view, default_mosaic);
+            assert!(expected.contains(&format!("const SERVER_DEFAULT_MODE = \"{mode}\"")));
+            let (base, task) =
+                serve_test_router(route_maplibre_viewer(Router::new(), view, default_mosaic)).await;
+            for path in ["/", "/maplibre"] {
+                let response = client.get(format!("{base}{path}")).send().await.unwrap();
+                assert_eq!(response.status(), reqwest::StatusCode::OK);
+                assert_eq!(
+                    response.headers()[header::CONTENT_TYPE],
+                    "text/html; charset=utf-8"
+                );
+                assert_eq!(
+                    response.bytes().await.unwrap().as_ref(),
+                    expected.as_bytes()
+                );
+            }
+            task.abort();
+        }
     }
 
     #[cfg(feature = "stac")]
@@ -619,7 +619,6 @@ mod tests {
         }))
     }
 
-    #[cfg(feature = "stac")]
     async fn serve_test_router(app: Router) -> (String, JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -672,13 +671,12 @@ mod tests {
             .join(data_name)
             .exists());
         let data_state = server::AppState::new(
-            None,
             Some(std::path::PathBuf::from("tests/fixtures")),
             vec![data_name.to_string()],
             "http://127.0.0.1:0",
-            Arc::new(BlockCache::new(BlockCacheConfig::default())),
+            BlockCache::new(BlockCacheConfig::default()),
         );
-        let (data_base, data_task) = serve_test_router(server::router(data_state)).await;
+        let (data_base, data_task) = serve_test_router(server::router(Arc::new(data_state))).await;
         let requests = Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let fixture = StacFixture {
             asset_url: format!("{data_base}/data/{data_name}"),
@@ -704,18 +702,18 @@ mod tests {
             .build();
         let demo_state = server::AppState::new(
             None,
-            None,
             Vec::new(),
             "http://127.0.0.1:0",
-            Arc::new(BlockCache::new(BlockCacheConfig::default())),
+            BlockCache::new(BlockCacheConfig::default()),
         )
-        .with_stac_mosaic(Arc::new(mosaic));
+        .with_stac_mosaic(mosaic);
+        let demo_state = Arc::new(demo_state);
         for query in [
             "version=3.0&type=rgb&bidx=1&bidx=2&bidx=3&extensions=%5B%22https%3A%2F%2Fmapseekai.github.io%2Fraster-style%2Fextensions%2Fraster%2Fmosaic%2Fv1.0.0%2Fschema.json%22%5D&extension_fields=%7B%22raster%3Amosaic%22%3A%7B%22pixel_selection%22%3A%22first%22%2C%22stage%22%3A%22before_channels%22%7D%7D",
             "version=3.0&type=rgb&bidx=1&bidx=2&bidx=3&extensions=%5B%22https%3A%2F%2Fmapseekai.github.io%2Fraster-style%2Fextensions%2Fraster%2Fmosaic%2Fv1.0.0%2Fschema.json%22%5D&extension_fields=%7B%22raster%3Amosaic%22%3A%7B%22pixel_selection%22%3A%22mean%22%2C%22stage%22%3A%22after_channels%22%7D%7D",
         ] {
             let response = server::mosaic_tile_handler(
-                axum::extract::State(demo_state.clone()),
+                axum::extract::State(Arc::clone(&demo_state)),
                 axum::extract::Path((
                     "WebMercatorQuad".to_string(),
                     coord.z,
@@ -759,16 +757,18 @@ mod tests {
         let y = ((1.0 - (lat.tan() + 1.0 / lat.cos()).ln() / std::f64::consts::PI) / 2.0 * grid)
             .floor() as u32;
         let state = server::AppState::new(
-            Some(Arc::new(tiler)),
             None,
             vec![],
             "http://127.0.0.1:0",
-            Arc::new(BlockCache::new(BlockCacheConfig::default())),
-        );
+            BlockCache::new(BlockCacheConfig::default()),
+        )
+        .with_default_tiler(tiler);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move {
-            axum::serve(listener, server::router(state)).await.unwrap();
+            axum::serve(listener, server::router(Arc::new(state)))
+                .await
+                .unwrap();
         });
         let client = reqwest::Client::new();
         let mut visible = false;

@@ -65,7 +65,7 @@ impl TilerConfig {
     }
 }
 
-/// Resolved read/warp window for one output tile (see [`Tiler::tile_window`]).
+/// Resolved read/warp window for one output tile (see [`TileWindow::for_tile`]).
 struct TileWindow {
     level: usize,
     col: i64,
@@ -79,6 +79,127 @@ struct TileWindow {
     dst_bbox: Bbox,
 }
 
+impl TileWindow {
+    /// Select the overview and clip the read window, including the resampling halo.
+    /// Returns `None` for an empty window or a tile outside the projection's valid domain.
+    fn for_tile(reader: &CogReader, coord: TileCoord, style: &TileStyle) -> AgResult<Option<Self>> {
+        let tms = Tms::cached(coord.tms)?;
+        let dst_bbox = tms.tile_bbox(coord.z, coord.x, coord.y)?;
+        let dst_crs = tms.crs();
+
+        let bbox_in_src = if reader.src_crs() == &dst_crs {
+            dst_bbox
+        } else {
+            let mut read_bbox = dst_bbox;
+            if crate::warp::projection::is_epsg(&dst_crs, 4326)
+                && crate::warp::projection::is_epsg(reader.src_crs(), 3857)
+                && (dst_bbox.ymin <= -90.0 || dst_bbox.ymax >= 90.0)
+            {
+                // Clip the read plan to actual coverage before projecting singular poles.
+                let [_, south, _, north] = reader.wgs84_bounds()?;
+                let pole = 90.0_f64.next_down();
+                read_bbox.ymin = read_bbox.ymin.max(south.max(-pole));
+                read_bbox.ymax = read_bbox.ymax.min(north.min(pole));
+                if read_bbox.ymin >= read_bbox.ymax {
+                    return Ok(None);
+                }
+            }
+            match Tiler::reproject_bbox(&read_bbox, &dst_crs, reader.src_crs()) {
+                Ok(b) => b,
+                Err(AgError::ProjectionDomain(_)) => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        };
+
+        let target_gsd =
+            bbox_in_src.width().abs().max(bbox_in_src.height().abs()) / f64::from(style.tilesize);
+        let level = if style.raster.categorical {
+            // Source overviews do not carry a category-preservation proof.
+            0
+        } else {
+            reader.pick_overview(target_gsd)
+        };
+
+        let (ifd, level_tr, level_gsd) = reader.level_geometry(level)?;
+        let (image_width, image_height) = (ifd.image_width(), ifd.image_height());
+        let source_bands = u64::from(ifd.samples_per_pixel());
+        let (raw_col, raw_row, raw_width, raw_height) = level_tr
+            .window_for_bbox(&bbox_in_src)
+            .ok_or_else(|| AgError::Warp("source pixel window is non-finite, out of range, or its GeoTransform is not invertible".into()))?;
+        let same_crs = reader.src_crs() == &dst_crs;
+        let res_matches = level_gsd > 0.0 && ((target_gsd - level_gsd).abs() / level_gsd) < 0.01;
+        let aligned = same_crs && res_matches;
+        let tile_size = style.tilesize as usize;
+        let kernel = if same_crs {
+            style.resampling
+        } else {
+            style.reproject
+        };
+
+        // B-splines smooth even at exact pixel centers, so they still need
+        // convolution and the halo below on an otherwise identical grid.
+        if aligned && kernel != crate::warp::resampler::Resampling::CubicSpline {
+            if let Some((pc, pr)) = Tiler::passthrough_window(&level_tr, &dst_bbox, tile_size) {
+                let in_bounds = pc >= 0
+                    && pr >= 0
+                    && (pc as u64 + tile_size as u64) <= u64::from(image_width)
+                    && (pr as u64 + tile_size as u64) <= u64::from(image_height);
+                if in_bounds {
+                    return Ok(Some(Self {
+                        level,
+                        col: pc,
+                        row: pr,
+                        width: tile_size as u64,
+                        height: tile_size as u64,
+                        source_bands,
+                        is_passthrough: true,
+                        dst_crs,
+                        dst_bbox,
+                    }));
+                }
+            }
+        }
+
+        let halo = match kernel {
+            crate::warp::resampler::Resampling::Lanczos => 3,
+            crate::warp::resampler::Resampling::Cubic
+            | crate::warp::resampler::Resampling::CubicSpline => 2,
+            crate::warp::resampler::Resampling::Nearest => 0,
+            _ => 1,
+        };
+        let raw = (
+            raw_col
+                .checked_sub(halo)
+                .ok_or_else(|| AgError::Warp("column halo overflow".into()))?,
+            raw_row
+                .checked_sub(halo)
+                .ok_or_else(|| AgError::Warp("row halo overflow".into()))?,
+            raw_width
+                .checked_add(2 * halo as u64)
+                .ok_or_else(|| AgError::Warp("width halo overflow".into()))?,
+            raw_height
+                .checked_add(2 * halo as u64)
+                .ok_or_else(|| AgError::Warp("height halo overflow".into()))?,
+        );
+        let (col, row, width, height) =
+            Tiler::clamp_window((image_width, image_height), raw.0, raw.1, raw.2, raw.3)?;
+        if width == 0 || height == 0 {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            level,
+            col,
+            row,
+            width,
+            height,
+            source_bands,
+            is_passthrough: false,
+            dst_crs,
+            dst_bbox,
+        }))
+    }
+}
+
 impl Tiler {
     /// Build a `Tiler` that shares the reader's [`CpuLimiter`], so decode,
     /// stitch, warp and render all draw from one CPU budget. In a mosaic, where
@@ -86,8 +207,8 @@ impl Tiler {
     /// the whole mosaic's CPU work — preventing oversubscription. Use
     /// [`Self::with_config`] to give a single-source tiler its own bound.
     pub fn new(reader: Arc<CogReader>) -> Self {
-        let cpu = reader.cpu_limiter();
-        let work_budget = reader.work_budget();
+        let cpu = reader.cpu_limiter().clone();
+        let work_budget = reader.work_budget().clone();
         Self {
             reader,
             cpu,
@@ -101,7 +222,7 @@ impl Tiler {
     /// `config.max_blocking_tasks` (does not share the reader's limiter). Prefer
     /// [`Self::new`] when you want one shared process/mosaic-wide budget.
     pub fn with_config(reader: Arc<CogReader>, config: TilerConfig) -> Self {
-        let work_budget = reader.work_budget();
+        let work_budget = reader.work_budget().clone();
         Self {
             reader,
             cpu: CpuLimiter::new(config.blocking_task_limit()),
@@ -155,138 +276,16 @@ impl Tiler {
         self.reader.wgs84_bounds()
     }
 
-    /// Pure planning: destination grid → overview level + clamped pixel window.
-    /// Returns `None` when the tile is fully outside the COG or outside the
-    /// projection's valid domain. Shared by [`Self::warp_tile`] (mosaic
-    /// per-asset path) and the fused [`Self::tile`] path.
-    fn tile_window(&self, coord: TileCoord, style: &TileStyle) -> AgResult<Option<TileWindow>> {
-        let tms = Tms::cached(coord.tms)?;
-        let dst_bbox = tms.tile_bbox(coord.z, coord.x, coord.y)?;
-        let dst_crs = tms.crs();
-
-        let bbox_in_src = if self.reader.src_crs() == &dst_crs {
-            dst_bbox
-        } else {
-            let mut read_bbox = dst_bbox;
-            if crate::warp::projection::is_epsg(&dst_crs, 4326)
-                && crate::warp::projection::is_epsg(self.reader.src_crs(), 3857)
-                && (dst_bbox.ymin <= -90.0 || dst_bbox.ymax >= 90.0)
-            {
-                // Clip the read plan to actual coverage before projecting singular poles.
-                let [_, south, _, north] = self.reader.wgs84_bounds()?;
-                let pole = 90.0_f64.next_down();
-                read_bbox.ymin = read_bbox.ymin.max(south.max(-pole));
-                read_bbox.ymax = read_bbox.ymax.min(north.min(pole));
-                if read_bbox.ymin >= read_bbox.ymax {
-                    return Ok(None);
-                }
-            }
-            match Self::reproject_bbox(&read_bbox, &dst_crs, self.reader.src_crs()) {
-                Ok(b) => b,
-                Err(AgError::ProjectionDomain(_)) => return Ok(None),
-                Err(e) => return Err(e),
-            }
-        };
-
-        let target_gsd =
-            bbox_in_src.width().abs().max(bbox_in_src.height().abs()) / f64::from(style.tilesize);
-        let level = if style.raster.categorical {
-            // Source overviews do not carry a category-preservation proof.
-            0
-        } else {
-            self.reader.pick_overview(target_gsd)
-        };
-
-        let (ifd, level_tr, level_gsd) = self.reader.level_geometry(level)?;
-        let (image_width, image_height) = (ifd.image_width(), ifd.image_height());
-        let source_bands = u64::from(ifd.samples_per_pixel());
-        let (raw_col, raw_row, raw_width, raw_height) = level_tr
-            .window_for_bbox(&bbox_in_src)
-            .ok_or_else(|| AgError::Warp("source pixel window is non-finite, out of range, or its GeoTransform is not invertible".into()))?;
-        let same_crs = self.reader.src_crs() == &dst_crs;
-        let res_matches = level_gsd > 0.0 && ((target_gsd - level_gsd).abs() / level_gsd) < 0.01;
-        let aligned = same_crs && res_matches;
-        let tile_size = style.tilesize as usize;
-        let kernel = if same_crs {
-            style.resampling
-        } else {
-            style.reproject
-        };
-
-        // B-splines smooth even at exact pixel centers, so they still need
-        // convolution and the halo below on an otherwise identical grid.
-        if aligned && kernel != crate::warp::resampler::Resampling::CubicSpline {
-            if let Some((pc, pr)) = Self::passthrough_window(&level_tr, &dst_bbox, tile_size) {
-                let in_bounds = pc >= 0
-                    && pr >= 0
-                    && (pc as u64 + tile_size as u64) <= u64::from(image_width)
-                    && (pr as u64 + tile_size as u64) <= u64::from(image_height);
-                if in_bounds {
-                    return Ok(Some(TileWindow {
-                        level,
-                        col: pc,
-                        row: pr,
-                        width: tile_size as u64,
-                        height: tile_size as u64,
-                        source_bands,
-                        is_passthrough: true,
-                        dst_crs,
-                        dst_bbox,
-                    }));
-                }
-            }
-        }
-
-        let halo = match kernel {
-            crate::warp::resampler::Resampling::Lanczos => 3,
-            crate::warp::resampler::Resampling::Cubic
-            | crate::warp::resampler::Resampling::CubicSpline => 2,
-            crate::warp::resampler::Resampling::Nearest => 0,
-            _ => 1,
-        };
-        let raw = (
-            raw_col
-                .checked_sub(halo)
-                .ok_or_else(|| AgError::Warp("column halo overflow".into()))?,
-            raw_row
-                .checked_sub(halo)
-                .ok_or_else(|| AgError::Warp("row halo overflow".into()))?,
-            raw_width
-                .checked_add(2 * halo as u64)
-                .ok_or_else(|| AgError::Warp("width halo overflow".into()))?,
-            raw_height
-                .checked_add(2 * halo as u64)
-                .ok_or_else(|| AgError::Warp("height halo overflow".into()))?,
-        );
-        let (col, row, width, height) =
-            Self::clamp_window((image_width, image_height), raw.0, raw.1, raw.2, raw.3)?;
-        if width == 0 || height == 0 {
-            return Ok(None);
-        }
-        Ok(Some(TileWindow {
-            level,
-            col,
-            row,
-            width,
-            height,
-            source_bands,
-            is_passthrough: false,
-            dst_crs,
-            dst_bbox,
-        }))
-    }
-
-    /// Read + warp the source COG onto the destination tile grid. Returns
-    /// `None` when the tile is fully outside the COG or outside the
-    /// projection's valid domain — [`Tiler::tile`] turns that into "no tile"
-    /// (HTTP 204). Returns sorted, unique source dependencies; with
-    /// raster:mosaic.stage=after_channels it returns expression outputs instead.
-    /// NoData is consumed into the mask. This is the per-asset mosaic primitive.
+    /// Warp the source COG into an owned image on the destination tile grid.
+    /// Returns `None` when the read window is empty or the tile is outside the
+    /// projection's valid domain. A valid window can yield a fully masked image.
+    /// The output contains the sorted, unique source bands or, for mosaic stage
+    /// `after_channels`, the expression outputs. The mask accounts for NoData.
     pub async fn warp_tile(
         &self,
         coord: TileCoord,
         style: &TileStyle,
-    ) -> AgResult<Option<Arc<ImageData>>> {
+    ) -> AgResult<Option<ImageData>> {
         self.warp_tile_with_options(coord, style, &RequestOptions::default())
             .await
     }
@@ -297,12 +296,12 @@ impl Tiler {
         coord: TileCoord,
         style: &TileStyle,
         options: &RequestOptions,
-    ) -> AgResult<Option<Arc<ImageData>>> {
+    ) -> AgResult<Option<ImageData>> {
         self.request_limiter
             .run(self.request_timeout, options, |context| async move {
                 self.work_budget
                     .run_request(&context, |attempt| async move {
-                        self.warp_tile_in_request(coord, style, &attempt).await
+                        self.warp_tile_in_request(coord, style, attempt).await
                     })
                     .await
             })
@@ -313,11 +312,11 @@ impl Tiler {
         &self,
         coord: TileCoord,
         style: &TileStyle,
-        context: &RequestContext,
-    ) -> AgResult<Option<Arc<ImageData>>> {
+        context: RequestContext,
+    ) -> AgResult<Option<ImageData>> {
         context.check()?;
         raster::check_source_alpha(&self.reader)?;
-        let Some(window) = self.tile_window_async(coord, style, context).await? else {
+        let Some(window) = self.tile_window_async(coord, style, &context).await? else {
             return Ok(None);
         };
         let bands = window
@@ -329,8 +328,8 @@ impl Tiler {
             bands,
             u64::from(style.tilesize),
         )?;
-        let context = &context.with_work_reservation(self.work_budget.try_reserve(work_bytes)?);
-        let mut src: Arc<ImageData> = self
+        let context = context.with_work_reservation(self.work_budget.try_reserve(work_bytes)?);
+        let mut src = self
             .reader
             .read_window(
                 window.level,
@@ -341,9 +340,7 @@ impl Tiler {
             )
             .await?;
         context.check()?;
-        if let Some(nodata) = style.nodata {
-            Arc::make_mut(&mut src).nodata = Some(nodata);
-        }
+        src.nodata = style.nodata.or(src.nodata);
         let raster = style.raster.clone();
         let tile_size = style.tilesize as usize;
         let kernel = if src.crs == window.dst_crs {
@@ -351,8 +348,7 @@ impl Tiler {
         } else {
             style.reproject
         };
-        let request_context = context.clone();
-        self.run_tile_cpu(context, "raster mosaic channels", move || {
+        self.run_tile_cpu(context, "raster mosaic channels", move |context| {
             let warped = match raster.warp_dependencies(
                 &src,
                 &window.dst_crs,
@@ -364,18 +360,15 @@ impl Tiler {
                 Err(AgError::ProjectionDomain(_)) => return Ok(None),
                 Err(error) => return Err(error),
             };
-            request_context.check()?;
-            Ok(Some(Arc::new(raster.prepare_mosaic(warped))))
+            context.check()?;
+            Ok(Some(raster.prepare_mosaic(warped)))
         })
         .await
     }
 
-    /// Render one tile. Returns `Ok(None)` when the tile lies fully outside
-    /// the dataset (or the projection's valid domain) — callers should treat
-    /// that as "no tile" (e.g. HTTP 204) rather than synthesising a blank one,
-    /// so out-of-range areas stay empty for every output format (a black JPEG
-    /// would otherwise cover the map where PNG/WebP stay transparent).
-    /// In-range tiles that happen to be all-nodata still render normally
+    /// Render one tile. An empty read window or a tile outside the projection's
+    /// valid domain returns `Ok(None)`, which the example server maps to HTTP 204.
+    /// An in-range tile containing only NoData still renders normally
     /// (transparent for PNG/WebP).
     #[cfg_attr(feature = "perf-tracing", tracing::instrument(
         skip(self, style),
@@ -398,7 +391,7 @@ impl Tiler {
             .run(self.request_timeout, options, |context| async move {
                 self.work_budget
                     .run_request(&context, |attempt| async move {
-                        self.tile_in_request(coord, style, &attempt).await
+                        self.tile_in_request(coord, style, attempt).await
                     })
                     .await
             })
@@ -409,7 +402,7 @@ impl Tiler {
         &self,
         coord: TileCoord,
         style: &TileStyle,
-        context: &RequestContext,
+        context: RequestContext,
     ) -> AgResult<Option<Bytes>> {
         context.check()?;
         raster::check_source_alpha(&self.reader)?;
@@ -417,7 +410,7 @@ impl Tiler {
         #[cfg(feature = "perf-tracing")]
         let started = Instant::now();
         let compiled = compile_cached(style).await?;
-        let Some(window) = self.tile_window_async(coord, style, context).await? else {
+        let Some(window) = self.tile_window_async(coord, style, &context).await? else {
             crate::perf_trace! {
                 tracing::debug!(
                     total_ms = duration_ms(started.elapsed()),
@@ -433,11 +426,11 @@ impl Tiler {
                 false,
                 &self.cpu,
                 &self.work_budget,
-                context,
+                &context,
             )
             .await?
         } else {
-            compiled.raster.clone()
+            compiled.raster
         };
         let work_bytes = tile_work_bytes(
             window.width,
@@ -445,10 +438,10 @@ impl Tiler {
             window.source_bands,
             u64::from(style.tilesize),
         )?;
-        let context = &context.with_work_reservation(self.work_budget.try_reserve(work_bytes)?);
+        let context = context.with_work_reservation(self.work_budget.try_reserve(work_bytes)?);
         #[cfg(feature = "perf-tracing")]
         let planned = started.elapsed();
-        let mut src: Arc<ImageData> = self
+        let mut src = self
             .reader
             .read_window(
                 window.level,
@@ -459,9 +452,7 @@ impl Tiler {
             )
             .await?;
         context.check()?;
-        if let Some(nodata) = style.nodata {
-            Arc::make_mut(&mut src).nodata = Some(nodata);
-        }
+        src.nodata = style.nodata.or(src.nodata);
         #[cfg(feature = "perf-tracing")]
         let read_done = started.elapsed();
 
@@ -471,9 +462,8 @@ impl Tiler {
         } else {
             style.reproject
         };
-        let request_context = context.clone();
         let tile_bytes = self
-            .run_tile_cpu(context, "tile", move || {
+            .run_tile_cpu(context, "tile", move |context| {
                 let result = if window.is_passthrough {
                     raster.render(&src, src.nodata, compiled.format)
                 } else {
@@ -486,7 +476,7 @@ impl Tiler {
                         compiled.format,
                     )
                 };
-                request_context.check()?;
+                context.check()?;
                 match result {
                     Ok(bytes) => Ok(Some(bytes)),
                     Err(AgError::ProjectionDomain(_)) => Ok(None),
@@ -518,10 +508,10 @@ impl Tiler {
         style: &TileStyle,
         context: &RequestContext,
     ) -> AgResult<Option<TileWindow>> {
-        let this = self.clone();
+        let reader = self.reader.clone();
         let style = style.clone();
-        self.run_tile_cpu(context, "tile_window", move || {
-            this.tile_window(coord, &style)
+        self.run_tile_cpu(context.clone(), "tile_window", move |_| {
+            TileWindow::for_tile(&reader, coord, &style)
         })
         .await
     }
@@ -538,13 +528,13 @@ impl Tiler {
     /// permit, N permit-holding jobs could starve all remaining acquisitions.
     async fn run_tile_cpu<T, F>(
         &self,
-        context: &RequestContext,
+        context: RequestContext,
         label: &'static str,
         f: F,
     ) -> AgResult<T>
     where
         T: Send + 'static,
-        F: FnOnce() -> AgResult<T> + Send + 'static,
+        F: FnOnce(&RequestContext) -> AgResult<T> + Send + 'static,
     {
         context.check()?;
         let permit = self
@@ -552,13 +542,9 @@ impl Tiler {
             .acquire()
             .await
             .map_err(|_| AgError::Warp(format!("{label} cpu limiter closed")))?;
-        let context = context.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            context.check()?;
-            let result = f();
-            context.check()?;
-            result
+            RequestContext::run_blocking(Some(&context), || f(&context))
         })
         .await
         .map_err(|e| AgError::Warp(format!("{label} join: {e}")))?
@@ -684,7 +670,7 @@ mod tests {
             .is_none());
         }
     }
-    use super::{Tiler, TilerConfig};
+    use super::{TileWindow, Tiler, TilerConfig};
     use crate::bounds::{Bbox, GeoTransform};
 
     #[test]
@@ -895,7 +881,7 @@ mod tests {
                         let context =
                             context.with_work_reservation(task_budget.try_reserve(70).unwrap());
                         tiler
-                            .run_tile_cpu(&context, "held test stage", move || {
+                            .run_tile_cpu(context, "held test stage", move |_| {
                                 entered_tx.send(()).unwrap();
                                 release_rx.recv().unwrap();
                                 Ok(())
@@ -954,6 +940,8 @@ mod tests {
 
     #[tokio::test]
     async fn lanczos_plan_reads_full_kernel_halo() {
+        use crate::style::TileStyle;
+
         let reader = crate::io::CogReader::builder()
             .snapshot_policy(crate::io::SnapshotPolicy::AssumeImmutable)
             .open_object_store(
@@ -964,7 +952,6 @@ mod tests {
             )
             .await
             .unwrap();
-        let tiler = Tiler::new(std::sync::Arc::new(reader));
         let (x, y) = lonlat_to_tile(10.032, 20.032, 18);
         let coord = crate::tms::TileCoord {
             tms: crate::tms::TileMatrixSet::WebMercatorQuad,
@@ -972,20 +959,17 @@ mod tests {
             x,
             y,
         };
-        let nearest = tiler
-            .tile_window(coord, &crate::style::TileStyle::default())
+        let nearest = TileWindow::for_tile(&reader, coord, &TileStyle::default())
             .unwrap()
             .unwrap();
-        let lanczos = tiler
-            .tile_window(
-                coord,
-                &crate::style::TileStyle::from_raster_query(
-                    "version=3.0&type=gray&reproject=lanczos&bidx=1",
-                )
+        let lanczos = TileWindow::for_tile(
+            &reader,
+            coord,
+            &TileStyle::from_raster_query("version=3.0&type=gray&reproject=lanczos&bidx=1")
                 .unwrap(),
-            )
-            .unwrap()
-            .unwrap();
+        )
+        .unwrap()
+        .unwrap();
         assert!(lanczos.col <= nearest.col - 3 && lanczos.row <= nearest.row - 3);
         assert!(lanczos.width >= nearest.width + 6 && lanczos.height >= nearest.height + 6);
     }
@@ -1013,8 +997,10 @@ mod tests {
             "version=3.0&type=gray&nodata=100&reproject=bilinear&bidx=1",
         )
         .unwrap();
-        let window = tiler.tile_window(coord, &style).unwrap().unwrap();
-        let mut source = (*tiler
+        let window = TileWindow::for_tile(&tiler.reader, coord, &style)
+            .unwrap()
+            .unwrap();
+        let mut source = tiler
             .reader
             .read_window(
                 window.level,
@@ -1024,8 +1010,7 @@ mod tests {
                 window.height,
             )
             .await
-            .unwrap())
-        .clone();
+            .unwrap();
         source.nodata = Some(100.0);
         // Raster Style warps only referenced bands, in floating point.
         source.pixels = crate::pixel::PixelData::F64(

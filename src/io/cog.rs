@@ -39,18 +39,16 @@ use object_store::{ClientOptions, ObjectStore};
 pub(crate) async fn build_http_transport<T: Send + 'static>(
     build: impl FnOnce() -> AgResult<T> + Send + 'static,
 ) -> AgResult<T> {
-    static LIMITER: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
-    let limiter = LIMITER
-        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(8)))
-        .clone();
+    static LIMITER: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    let limiter = LIMITER.get_or_init(|| tokio::sync::Semaphore::new(8));
     let permit = limiter
-        .acquire_owned()
+        .acquire()
         .await
         .map_err(|_| AgError::Tiff("HTTP construction limiter closed".into()))?;
     let request = crate::request::RequestContext::current();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        crate::request::RequestContext::run_blocking(request, build)
+        crate::request::RequestContext::run_blocking(request.as_ref(), build)
     })
     .await
     .map_err(|_| AgError::Tiff("HTTP construction task failed".into()))?
@@ -124,7 +122,7 @@ pub struct ReaderConfig {
     /// Caller-supplied id for this logical source (same id ⇒ shared blocks).
     pub source_id: String,
     /// Shared decoded-block cache injected by the caller.
-    pub block_cache: Arc<BlockCache>,
+    pub block_cache: BlockCache,
     /// Shared CPU-job limiter. When `None`, the reader builds its own sized to
     /// `max_decode_tasks`. Inject the same [`CpuLimiter`] into several readers
     /// (and their [`Tiler`](crate::tiler::Tiler)s) to bound the whole process/mosaic
@@ -160,7 +158,7 @@ impl Default for ReaderConfig {
             read_limiter: None,
             max_decode_tasks: default_blocking_permits(),
             source_id: format!("cog-{}", NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed)),
-            block_cache: Arc::new(BlockCache::new(BlockCacheConfig::default())),
+            block_cache: BlockCache::new(BlockCacheConfig::default()),
             cpu_limiter: None,
             prefetch_ring: 0,
         }
@@ -211,7 +209,7 @@ pub struct CogReader {
     // Instance identity also isolates opaque readers with independently scoped source IDs.
     statistics_id: u64,
     /// Shared decoded-block cache (may be shared across readers).
-    block_cache: Arc<BlockCache>,
+    block_cache: BlockCache,
     /// Shared CPU-job limiter, covering decode + stitch here and warp + render
     /// in the [`Tiler`](crate::tiler::Tiler) built from this reader.
     cpu: CpuLimiter,
@@ -236,7 +234,7 @@ impl fmt::Debug for CogReader {
 /// existing [`ObjectReader`].
 ///
 /// ```no_run
-/// # async fn demo(cache: std::sync::Arc<async_geotiff::io::BlockCache>) -> async_geotiff::error::AgResult<()> {
+/// # async fn demo(cache: async_geotiff::io::BlockCache) -> async_geotiff::error::AgResult<()> {
 /// use async_geotiff::io::CogReader;
 /// let reader = CogReader::builder()
 ///     .source_id("scene-42")
@@ -261,9 +259,10 @@ impl CogReaderBuilder {
 
     /// Share one capacity for cached decoded blocks across readers.
     ///
-    /// Give each reader a distinct `source_id` when you pass the same cache.
+    /// Clone the cache handle to reuse it across readers. Use distinct
+    /// `source_id` values for distinct sources sharing a cache.
     /// Active work uses a separate [`crate::work_budget::WorkBudget`].
-    pub fn block_cache(mut self, block_cache: Arc<BlockCache>) -> Self {
+    pub fn block_cache(mut self, block_cache: BlockCache) -> Self {
         self.config.block_cache = block_cache;
         self
     }
@@ -271,7 +270,7 @@ impl CogReaderBuilder {
     /// Size a fresh private decoded-block cache — shorthand for
     /// [`Self::block_cache`] with a new [`BlockCache`] built from `cache`.
     pub fn cache_config(mut self, cache: BlockCacheConfig) -> Self {
-        self.config.block_cache = Arc::new(BlockCache::new(cache));
+        self.config.block_cache = BlockCache::new(cache);
         self
     }
 
@@ -565,15 +564,16 @@ impl CogReader {
             let gdal_metadata = ifd.and_then(|i| i.gdal_metadata());
             crate::io::scale_offset::parse_scale_offset(gdal_metadata, bands)
         };
+        let decode_task_limit = config.decode_task_limit();
         let mut cog = Self {
             metadata_reservations: Arc::new(metadata_reservations),
             prefetch_tasks: std::sync::Mutex::new(tokio::task::JoinSet::new()),
-            work_budget: config.work_budget.clone(),
+            work_budget: config.work_budget,
             redact_transport_errors: config.redact_transport_errors,
             max_window_pixels: config.max_window_pixels,
             max_window_bytes: config.max_window_bytes,
             max_window_blocks: config.max_window_blocks,
-            read_limiter: config.read_limiter.clone().unwrap_or_else(|| {
+            read_limiter: config.read_limiter.unwrap_or_else(|| {
                 Arc::new(tokio::sync::Semaphore::new(
                     config
                         .max_concurrent_reads
@@ -589,13 +589,12 @@ impl CogReader {
             mask_ifd_indices,
             alpha_bands,
             band_scale_offset,
-            source_id: Arc::from(config.source_id.as_str()),
+            source_id: Arc::from(config.source_id),
             statistics_id: NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed),
-            block_cache: config.block_cache.clone(),
+            block_cache: config.block_cache,
             cpu: config
                 .cpu_limiter
-                .clone()
-                .unwrap_or_else(|| CpuLimiter::new(config.decode_task_limit())),
+                .unwrap_or_else(|| CpuLimiter::new(decode_task_limit)),
             prefetch_ring: config.prefetch_ring,
             prefetch_inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
@@ -652,14 +651,13 @@ impl CogReader {
     /// The shared CPU-job limiter backing this reader. A [`Tiler`](crate::tiler::Tiler) built from
     /// this reader reuses it so decode/stitch/warp/render all draw from one CPU
     /// budget.
-    pub fn cpu_limiter(&self) -> CpuLimiter {
-        self.cpu.clone()
+    pub fn cpu_limiter(&self) -> &CpuLimiter {
+        &self.cpu
     }
 
-    /// Clone the shared byte allowance used for metadata and active read buffers.
-    /// The clone joins the same allowance; it does not create a new budget.
-    pub fn work_budget(&self) -> crate::work_budget::WorkBudget {
-        self.work_budget.clone()
+    /// The shared byte allowance used for metadata and active read buffers.
+    pub fn work_budget(&self) -> &crate::work_budget::WorkBudget {
+        &self.work_budget
     }
 
     /// Native coordinate reference system parsed from the full-resolution IFD.
@@ -799,7 +797,7 @@ impl CogReader {
         pick_overview_from_gsds(&self.level_gsds, target_gsd)
     }
 
-    /// Read a pixel window. Each native tile in the window is resolved through
+    /// Read a pixel window as an owned image. Each native tile is resolved through
     /// the shared block cache (single-flight decode on a miss), and the decoded
     /// blocks are stitched into the requested window. Blocks are cached and may
     /// be shared across readers with the same `source_id`.
@@ -817,7 +815,7 @@ impl CogReader {
         row_off: i64,
         width: u64,
         height: u64,
-    ) -> AgResult<Arc<ImageData>> {
+    ) -> AgResult<ImageData> {
         #[cfg(feature = "perf-tracing")]
         let started = Instant::now();
         validate_window_shape(width, height)?;
@@ -962,7 +960,7 @@ impl CogReader {
             let info = data_info;
             move || -> AgResult<(PixelData, Option<Array2<bool>>)> {
                 let _work = work;
-                crate::request::RequestContext::run_blocking(request, || {
+                crate::request::RequestContext::run_blocking(request.as_ref(), || {
                     let refs: Vec<&async_tiff::Array> =
                         data_blocks.iter().map(|b| b.array()).collect();
                     let stitched = crate::io::window::stitch_with_info(
@@ -1045,7 +1043,7 @@ impl CogReader {
                 "read_window timing"
             );
         }
-        Ok(Arc::new(image))
+        Ok(image)
     }
 }
 
@@ -1567,7 +1565,7 @@ mod tests {
         async fn open_local_for_test(
             tif: &std::path::Path,
             source_id: &str,
-            cache: std::sync::Arc<crate::io::block_cache::BlockCache>,
+            cache: BlockCache,
         ) -> CogReader {
             use async_tiff::reader::ObjectReader;
             use object_store::local::LocalFileSystem;
@@ -1618,12 +1616,12 @@ mod tests {
             let tif = std::env::current_dir()
                 .unwrap()
                 .join("tests/fixtures/rgb_nodata.tif");
-            let cache = std::sync::Arc::new(BlockCache::new(BlockCacheConfig::default()));
+            let cache = BlockCache::new(BlockCacheConfig::default());
             let os_path = OsPath::from_filesystem_path(&tif).unwrap();
             let reader = ObjectReader::new(std::sync::Arc::new(LocalFileSystem::new()), os_path);
             let cog = CogReader::builder()
                 .source_id("prefetch-test")
-                .block_cache(std::sync::Arc::clone(&cache))
+                .block_cache(cache.clone())
                 .prefetch_ring(1)
                 .snapshot_policy(crate::io::SnapshotPolicy::AssumeImmutable)
                 .open(reader)
@@ -1664,7 +1662,7 @@ mod tests {
             let tif = std::env::current_dir()
                 .unwrap()
                 .join("tests/fixtures/rgb_nodata.tif");
-            let cache = std::sync::Arc::new(BlockCache::new(BlockCacheConfig::default()));
+            let cache = BlockCache::new(BlockCacheConfig::default());
             let r = open_local_for_test(&tif, "src-A", cache.clone()).await;
             let a = r.read_window(0, 0, 0, 64, 64).await.unwrap();
             let n1 = cache.flush_and_count().await;
@@ -1686,8 +1684,8 @@ mod tests {
             let tif = std::env::current_dir()
                 .unwrap()
                 .join("tests/fixtures/rgb_nodata.tif");
-            let cache = std::sync::Arc::new(BlockCache::new(BlockCacheConfig::default()));
-            let r = open_local_for_test(&tif, "src-A", cache.clone()).await;
+            let cache = BlockCache::new(BlockCacheConfig::default());
+            let r = open_local_for_test(&tif, "src-A", cache).await;
             let (w, h) = r.level_dimensions(0).unwrap();
             // A window far larger than the level must be rejected before it can
             // drive a giant allocation — not clamped, not read.
@@ -1711,7 +1709,7 @@ mod tests {
             let tif = std::env::current_dir()
                 .unwrap()
                 .join("tests/fixtures/rgb_nodata.tif");
-            let cache = std::sync::Arc::new(BlockCache::new(BlockCacheConfig::default()));
+            let cache = BlockCache::new(BlockCacheConfig::default());
             let a = open_local_for_test(&tif, "src-A", cache.clone()).await;
             let b = open_local_for_test(&tif, "src-B", cache.clone()).await;
             let _ = a.read_window(0, 0, 0, 32, 32).await.unwrap();
@@ -1731,17 +1729,13 @@ mod tests {
             let tif = std::env::current_dir()
                 .unwrap()
                 .join("tests/fixtures/rgb_nodata.tif");
-            let cache = std::sync::Arc::new(BlockCache::new(BlockCacheConfig::default()));
-            let r = std::sync::Arc::new(open_local_for_test(&tif, "src-sf", cache.clone()).await);
+            let cache = BlockCache::new(BlockCacheConfig::default());
+            let first = open_local_for_test(&tif, "src-sf", cache.clone()).await;
+            let second = open_local_for_test(&tif, "src-sf", cache.clone()).await;
 
-            // Two requests race the SAME cold window. `claim` is synchronous, so the
-            // first to enter the miss path owns every block's fetch; the second sees
-            // the in-flight entries and awaits them instead of re-fetching.
-            let r1 = std::sync::Arc::clone(&r);
-            let r2 = std::sync::Arc::clone(&r);
             let (a, b) = tokio::join!(
-                async move { r1.read_window(0, 0, 0, 64, 64).await },
-                async move { r2.read_window(0, 0, 0, 64, 64).await },
+                first.read_window(0, 0, 0, 64, 64),
+                second.read_window(0, 0, 0, 64, 64),
             );
             let a = a.unwrap();
             let b = b.unwrap();
@@ -1752,15 +1746,16 @@ mod tests {
             );
 
             let blocks = cache.flush_and_count().await;
-            let fetched = cache.stats().fetched;
+            let stats = cache.stats();
             assert!(blocks > 0, "cold reads must populate the cache");
             // Single-flight: each cold block is fetched exactly once across the two
             // concurrent requests. Without dedup the loser would re-fetch every
             // block, driving `fetched` up to 2× the number of cached blocks.
             assert_eq!(
-                fetched, blocks,
+                stats.fetched, blocks,
                 "each cold block must be fetched exactly once despite the race"
             );
+            assert_eq!(stats.decoded, blocks);
         }
 
         #[tokio::test]
@@ -1771,7 +1766,7 @@ mod tests {
             let tif = std::env::current_dir()
                 .unwrap()
                 .join("tests/fixtures/rgb_nodata.tif");
-            let cache = std::sync::Arc::new(BlockCache::new(BlockCacheConfig::default()));
+            let cache = BlockCache::new(BlockCacheConfig::default());
             let reader = open_local_for_test(&tif, "level-gsd-cache", cache).await;
 
             assert!(reader.level_count() > 1, "fixture must contain overviews");

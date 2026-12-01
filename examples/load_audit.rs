@@ -68,8 +68,8 @@ mod workload {
         }
     }
 
-    struct ActiveRequestGuard(Arc<HttpMetrics>);
-    impl Drop for ActiveRequestGuard {
+    struct ActiveRequestGuard<'a>(&'a HttpMetrics);
+    impl Drop for ActiveRequestGuard<'_> {
         fn drop(&mut self) {
             self.0.active_requests.fetch_sub(1, Ordering::Relaxed);
         }
@@ -102,7 +102,7 @@ mod workload {
         metrics
             .peak_active_requests
             .fetch_max(active, Ordering::Relaxed);
-        let _active = ActiveRequestGuard(metrics.clone());
+        let _active = ActiveRequestGuard(&metrics);
         tokio::time::sleep(Duration::from_millis(
             metrics.delay_ms.load(Ordering::Relaxed),
         ))
@@ -163,7 +163,7 @@ mod workload {
         Mosaic(MosaicTiler<FixedAssetSource>),
     }
     impl Renderer {
-        async fn create(base: &str, is_mosaic: bool, cache: Arc<BlockCache>) -> AgResult<Self> {
+        async fn create(base: &str, is_mosaic: bool, cache: BlockCache) -> AgResult<Self> {
             if is_mosaic {
                 let assets = (0..3)
                     .map(|i| AssetRef {
@@ -233,14 +233,14 @@ mod workload {
 
     async fn run_scenario(
         base: &str,
-        http: Arc<HttpMetrics>,
+        http: &HttpMetrics,
         name: &str,
         is_mosaic: bool,
         is_cold: bool,
         sample_count: usize,
         concurrency: usize,
     ) -> Value {
-        let cache = Arc::new(BlockCache::new(BlockCacheConfig::default()));
+        let cache = BlockCache::new(BlockCacheConfig::default());
         let warm = if is_cold {
             None
         } else {
@@ -276,7 +276,7 @@ mod workload {
                     let cache = if renderer.is_some() {
                         shared_cache
                     } else {
-                        Arc::new(BlockCache::new(BlockCacheConfig::default()))
+                        BlockCache::new(BlockCacheConfig::default())
                     };
                     let renderer = match renderer {
                         Some(r) => r,
@@ -316,8 +316,8 @@ mod workload {
             "get_count":get_count,"http_before":before,"http_after":after,"cache_before":cache_before,"cache_after":cache_json(&cache),"cold_request_caches":cold_caches,"work_budget":work_json()})
     }
 
-    async fn run_cancellation(base: &str, http: Arc<HttpMetrics>, concurrency: usize) -> Value {
-        let cache = Arc::new(BlockCache::new(BlockCacheConfig::default()));
+    async fn run_cancellation(base: &str, http: &HttpMetrics, concurrency: usize) -> Value {
+        let cache = BlockCache::new(BlockCacheConfig::default());
         let renderer = Arc::new(Renderer::create(base, false, cache.clone()).await.unwrap());
         http.delay_ms.store(100, Ordering::Relaxed);
         let before = http.snapshot();
@@ -340,12 +340,12 @@ mod workload {
 
     async fn run_controlled_stop(
         base: &str,
-        http: Arc<HttpMetrics>,
+        http: &HttpMetrics,
         use_deadline: bool,
         is_mosaic: bool,
     ) -> Value {
         let limit = RequestLimiter::new(2);
-        let cache = Arc::new(BlockCache::new(BlockCacheConfig::default()));
+        let cache = BlockCache::new(BlockCacheConfig::default());
         let source = FixedAssetSource(
             (0..3)
                 .map(|i| AssetRef {
@@ -422,9 +422,9 @@ mod workload {
             "cache_at_return":cache_at_return,"cache_after_settle":cache_json(&cache)})
     }
 
-    async fn run_memory_rejection(base: &str, http: Arc<HttpMetrics>) -> Value {
+    async fn run_memory_rejection(base: &str, http: &HttpMetrics) -> Value {
         let budget = WorkBudget::new(64 * 1024);
-        let cache = Arc::new(BlockCache::new(BlockCacheConfig::default()));
+        let cache = BlockCache::new(BlockCacheConfig::default());
         let reader = CogReader::builder()
             .block_cache(cache.clone())
             .open_http(&format!("{base}/0.tif"))
@@ -486,24 +486,15 @@ mod workload {
             ("mosaic_warm", true, false),
         ] {
             results.push(
-                run_scenario(
-                    &base,
-                    http.clone(),
-                    name,
-                    is_mosaic,
-                    is_cold,
-                    samples,
-                    concurrency,
-                )
-                .await,
+                run_scenario(&base, &http, name, is_mosaic, is_cold, samples, concurrency).await,
             );
         }
-        results.push(run_cancellation(&base, http.clone(), concurrency).await);
+        results.push(run_cancellation(&base, &http, concurrency).await);
         for is_mosaic in [false, true] {
-            results.push(run_controlled_stop(&base, http.clone(), false, is_mosaic).await);
-            results.push(run_controlled_stop(&base, http.clone(), true, is_mosaic).await);
+            results.push(run_controlled_stop(&base, &http, false, is_mosaic).await);
+            results.push(run_controlled_stop(&base, &http, true, is_mosaic).await);
         }
-        results.push(run_memory_rejection(&base, http).await);
+        results.push(run_memory_rejection(&base, &http).await);
         server.abort();
         println!(
             "{}",

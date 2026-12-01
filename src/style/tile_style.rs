@@ -65,14 +65,34 @@ pub fn compile(style: &TileStyle) -> AgResult<CompiledTileStyle> {
 }
 
 /// Cache immutable plans by their normalized Raster Style document.
-pub async fn compile_cached(style: &TileStyle) -> AgResult<Arc<CompiledTileStyle>> {
-    static CACHE: OnceLock<moka::future::Cache<String, Arc<CompiledTileStyle>>> = OnceLock::new();
+pub async fn compile_cached(style: &TileStyle) -> AgResult<CompiledTileStyle> {
+    static CACHE: OnceLock<moka::future::Cache<String, CompiledTileStyle>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| moka::future::Cache::new(256));
-    let key = style.raster.style_json.clone();
-    if let Some(hit) = cache.get(&key).await {
+    let key = &style.raster.style_json;
+    if let Some(hit) = cache.get(key).await {
         return Ok(hit);
     }
-    let compiled = Arc::new(compile(style)?);
-    cache.insert(key, compiled.clone()).await;
+    let compiled = compile(style)?;
+    cache.insert(key.clone(), compiled.clone()).await;
     Ok(compiled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn compile_cache_shares_the_plan_for_equivalent_documents() {
+        let first = TileStyle::from_json(
+            r#"{"version":"3.0","renderer":{"type":"gray","bidx":[3]},"opacity":0.7249}"#,
+        )
+        .unwrap();
+        let second = TileStyle::from_json(
+            r#"{"opacity":0.7249,"renderer":{"bidx":[3],"type":"gray"},"version":"3.0"}"#,
+        )
+        .unwrap();
+        let first = compile_cached(&first).await.unwrap();
+        let second = compile_cached(&second).await.unwrap();
+        assert!(Arc::ptr_eq(&first.raster, &second.raster));
+    }
 }

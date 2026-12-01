@@ -7,7 +7,7 @@ weight: 30
 ## Share one cache {#cache}
 
 The default decoded-block cache budget is 512 MiB. A server with many readers
-should inject the same `Arc<BlockCache>` into every reader and mosaic. Give
+can pass clones of one `BlockCache` to its readers and mosaics. Give
 each distinct COG a stable source ID so cache entries cannot collide.
 
 This budget covers resident decoded blocks in the cache, not total process

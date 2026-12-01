@@ -57,17 +57,17 @@ impl Decoder for BoundedDecoder {
             Compression::LZW => decode_lzw(&buffer, expected_bytes)?,
             Compression::ModernJPEG => {
                 let mut tile_reader = Cursor::new(buffer);
-                let reader: Box<dyn Read + '_> = match jpeg_tables {
+                let prefix = match jpeg_tables {
                     Some(tables) => {
                         if tables.len() < 2 {
                             return Err(AsyncTiffError::General("truncated JPEG tables".into()));
                         }
                         tile_reader.read_exact(&mut [0; 2])?;
-                        Box::new(Cursor::new(&tables[..tables.len() - 2]).chain(tile_reader))
+                        &tables[..tables.len() - 2]
                     }
-                    None => Box::new(tile_reader),
+                    None => &[],
                 };
-                let mut decoder = jpeg_decoder::Decoder::new(reader);
+                let mut decoder = jpeg_decoder::Decoder::new(prefix.chain(tile_reader));
                 decoder.set_max_decoding_buffer_size(expected_bytes);
                 decoder.set_color_transform(match photometric {
                     PhotometricInterpretation::RGB => jpeg_decoder::ColorTransform::RGB,

@@ -23,7 +23,7 @@ Managed response buffers retain their byte reservation for the buffer lifetime.
 This is an active-work allowance, **not an OS RSS ceiling**. Completed
 caller-owned images, resident decoded caches, allocator overhead, runtime/TLS
 state and unrelated application allocations have different ownership. Set
-`CacheConfig::max_bytes` for decoded-cache residency, share caches deliberately,
+`BlockCacheConfig::max_bytes` for decoded-cache residency, share caches deliberately,
 and bound how many completed outputs the application retains.
 
 Reader defaults add per-operation validation:

@@ -84,12 +84,10 @@ never a truncated partial result. Configure all
 three limits through the builder:
 
 ```rust
-use std::sync::Arc;
-
-use async_geotiff::io::{BlockCache, CacheConfig};
+use async_geotiff::io::{BlockCache, BlockCacheConfig};
 use async_geotiff::mosaic::{HttpAccessPolicy, MosaicConfig, MosaicTiler};
 
-let cache = Arc::new(BlockCache::new(CacheConfig::default()));
+let cache = BlockCache::new(BlockCacheConfig::default());
 let config = MosaicConfig {
     chunk_size: 4,
     reader_capacity: 64,
@@ -98,7 +96,7 @@ let config = MosaicConfig {
 };
 let mosaic = MosaicTiler::builder(source)
     .config(config)
-    .block_cache(Arc::clone(&cache))
+    .block_cache(cache)
     .http_policy(HttpAccessPolicy::strict())
     .build();
 ```

@@ -15,6 +15,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{routing::get, Router};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::sync::Semaphore;
 use tracing::Instrument;
 
 use async_geotiff::error::{AgError, AgResult};
@@ -142,31 +143,18 @@ impl StageTimer {
     fn finish_ok_bytes(self, _bytes: &bytes::Bytes, _slow_tile_ms: Option<u64>) {}
 }
 
-/// Shared HTTP state.
-///
-/// - `default_tiler`: a single COG opened from the CLI argument (URL),
-///   served when no `?dataset=` is given.
-/// - `data_dir` + `datasets`: local `*.tif` discovered at startup and
-///   exposed over this server's `/data/<name>` route. `?dataset=<name>`
-///   opens that file over HTTP (loopback, same object_store HTTP path as
-///   production) and caches the `Tiler` lazily.
-#[derive(Clone)]
-pub enum Mosaic {
-    Json(Arc<MosaicTiler<MosaicJsonSource>>),
+enum Mosaic {
+    Json(MosaicTiler<MosaicJsonSource>),
     #[cfg(feature = "stac")]
-    Stac(Arc<MosaicTiler<StacSource>>),
+    Stac(MosaicTiler<StacSource>),
 }
 
 impl Mosaic {
     fn with_request_limiter(self, request_limiter: RequestLimiter) -> Self {
         match self {
-            Self::Json(tiler) => Self::Json(Arc::new(
-                tiler.as_ref().clone().with_request_limiter(request_limiter),
-            )),
+            Self::Json(tiler) => Self::Json(tiler.with_request_limiter(request_limiter)),
             #[cfg(feature = "stac")]
-            Self::Stac(tiler) => Self::Stac(Arc::new(
-                tiler.as_ref().clone().with_request_limiter(request_limiter),
-            )),
+            Self::Stac(tiler) => Self::Stac(tiler.with_request_limiter(request_limiter)),
         }
     }
 
@@ -184,55 +172,53 @@ impl Mosaic {
     }
 }
 
-#[derive(Clone)]
+/// Shared HTTP state, configured before the router starts accepting requests.
+///
+/// - `default_tiler`: a single COG opened from the CLI argument (URL),
+///   served when no `?dataset=` is given.
+/// - `data_dir` + `datasets`: local `*.tif` discovered at startup and
+///   exposed over this server's `/data/<name>` route. `?dataset=<name>`
+///   opens that file over HTTP (loopback, same object_store HTTP path as
+///   production) and caches the `Tiler` lazily.
 pub struct AppState {
-    pub default_tiler: Option<Arc<Tiler>>,
-    pub data_dir: Option<PathBuf>,
-    pub datasets: Arc<Vec<String>>,
+    default_tiler: Option<Arc<Tiler>>,
+    data_dir: Option<PathBuf>,
+    datasets: Vec<String>,
     /// Optional MosaicJSON-backed mosaic, served at `/mosaic/tiles/...`.
     /// Loaded once at startup from `ASYNC_GEOTIFF_MOSAIC` (file path).
-    pub mosaic: Option<Mosaic>,
+    mosaic: Option<Mosaic>,
     http_base: String,
     tilers: moka::future::Cache<String, Arc<Tiler>>,
     /// One cache capacity for decoded blocks shared by per-dataset readers.
-    block_cache: Arc<BlockCache>,
+    block_cache: BlockCache,
     /// One CPU-job limiter shared by every per-dataset reader+tiler, so the
     /// process is bound to a single CPU budget instead of one semaphore per
     /// cached dataset (which oversubscribes cores under load).
     cpu_limiter: CpuLimiter,
     prefetch_ring: u8,
     slow_tile_ms: Option<u64>,
-    request_slots: Arc<tokio::sync::Semaphore>,
+    request_slots: Semaphore,
     request_limiter: RequestLimiter,
     request_timeout: Duration,
     // Independent from tile admission: admitted tiles fetch this origin.
-    data_slots: Arc<tokio::sync::Semaphore>,
+    data_slots: Arc<Semaphore>,
     data_budget: WorkBudget,
 }
 
 impl AppState {
     pub fn new(
-        default_tiler: Option<Arc<Tiler>>,
         data_dir: Option<PathBuf>,
         datasets: Vec<String>,
         http_base: impl Into<String>,
-        block_cache: Arc<BlockCache>,
+        block_cache: BlockCache,
     ) -> Self {
         // Compile the SDK schema and Q3 bindings before accepting requests.
         TileStyle::from_raster_query("version=3.0&type=gray&bidx=1")
             .expect("built-in Raster Style is supported");
-        let requests = RequestLimiter::new(64);
         Self {
-            default_tiler: default_tiler.map(|tiler| {
-                Arc::new(
-                    tiler
-                        .as_ref()
-                        .clone()
-                        .with_request_limiter(requests.clone()),
-                )
-            }),
+            default_tiler: None,
             data_dir,
-            datasets: Arc::new(datasets),
+            datasets,
             mosaic: None,
             http_base: http_base.into(),
             tilers: moka::future::Cache::new(64),
@@ -240,28 +226,21 @@ impl AppState {
             cpu_limiter: CpuLimiter::default(),
             prefetch_ring: ReaderConfig::default().prefetch_ring,
             slow_tile_ms: None,
-            request_slots: Arc::new(tokio::sync::Semaphore::new(64)),
-            request_limiter: requests,
+            request_slots: Semaphore::new(64),
+            request_limiter: RequestLimiter::new(64),
             request_timeout: Duration::from_secs(30),
-            data_slots: Arc::new(tokio::sync::Semaphore::new(64)),
+            data_slots: Arc::new(Semaphore::new(64)),
             data_budget: WorkBudget::new(MAX_DATA_BUFFER_BYTES),
         }
     }
 
     /// Bounds HTTP tile requests including lazy reader selection/opening.
     pub fn with_request_tuning(mut self, max_in_flight: usize, timeout: Duration) -> Self {
-        self.request_slots = Arc::new(tokio::sync::Semaphore::new(
-            max_in_flight.clamp(1, tokio::sync::Semaphore::MAX_PERMITS),
-        ));
+        self.request_slots = Semaphore::new(max_in_flight.clamp(1, Semaphore::MAX_PERMITS));
         self.request_limiter = RequestLimiter::new(max_in_flight);
         self.request_timeout = timeout;
         self.default_tiler = self.default_tiler.map(|tiler| {
-            Arc::new(
-                tiler
-                    .as_ref()
-                    .clone()
-                    .with_request_limiter(self.request_limiter.clone()),
-            )
+            Arc::new(Arc::unwrap_or_clone(tiler).with_request_limiter(self.request_limiter.clone()))
         });
         self.mosaic = self
             .mosaic
@@ -287,14 +266,21 @@ impl AppState {
         self
     }
 
+    pub fn with_default_tiler(mut self, tiler: Tiler) -> Self {
+        self.default_tiler = Some(Arc::new(
+            tiler.with_request_limiter(self.request_limiter.clone()),
+        ));
+        self
+    }
+
     /// Attach a MosaicJSON-backed mosaic, exposed at `/mosaic/tiles/...`.
-    pub fn with_mosaic(mut self, mosaic: Arc<MosaicTiler<MosaicJsonSource>>) -> Self {
+    pub fn with_mosaic(mut self, mosaic: MosaicTiler<MosaicJsonSource>) -> Self {
         self.mosaic = Some(Mosaic::Json(mosaic).with_request_limiter(self.request_limiter.clone()));
         self
     }
 
     #[cfg(feature = "stac")]
-    pub fn with_stac_mosaic(mut self, mosaic: Arc<MosaicTiler<StacSource>>) -> Self {
+    pub fn with_stac_mosaic(mut self, mosaic: MosaicTiler<StacSource>) -> Self {
         self.mosaic = Some(Mosaic::Stac(mosaic).with_request_limiter(self.request_limiter.clone()));
         self
     }
@@ -312,7 +298,7 @@ impl AppState {
                     let url = self.dataset_url(name)?;
                     let reader = CogReader::builder()
                         .source_id(name)
-                        .block_cache(Arc::clone(&self.block_cache))
+                        .block_cache(self.block_cache.clone())
                         .cpu_limiter(self.cpu_limiter.clone())
                         .prefetch_ring(self.prefetch_ring)
                         .open_http(&url)
@@ -360,7 +346,7 @@ impl AppState {
     }
 }
 
-pub fn router(state: AppState) -> Router {
+pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route(
             "/tiles/{tms}/{z}/{x}/{ye}",
@@ -372,7 +358,7 @@ pub fn router(state: AppState) -> Router {
         )
         // Only tile routes: upstream /data self-fetches must not reacquire this pool.
         .route_layer(axum::middleware::from_fn_with_state(
-            state.clone(),
+            Arc::clone(&state),
             request_admission,
         ))
         .route("/datasets", get(datasets_handler))
@@ -389,11 +375,11 @@ pub fn router(state: AppState) -> Router {
 }
 
 async fn request_admission(
-    State(state): State<AppState>,
+    State(state): State<Arc<AppState>>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let Ok(_permit) = state.request_slots.clone().try_acquire_owned() else {
+    let Ok(_permit) = state.request_slots.try_acquire() else {
         return error_response(AgError::Overloaded);
     };
     let started = tokio::time::Instant::now();
@@ -405,7 +391,7 @@ async fn request_admission(
 }
 
 pub async fn tile_handler(
-    State(state): State<AppState>,
+    State(state): State<Arc<AppState>>,
     Path((tms_param, z, x, y_with_ext)): Path<(String, u8, u32, String)>,
     Query(params): Query<Vec<(String, String)>>,
     RawQuery(raw): RawQuery,
@@ -522,12 +508,12 @@ pub async fn tile_handler(
 /// `extensions` and pass `raster:mosaic` in `extension_fields`, including
 /// `pixel_selection` and `stage`; the SDK validates both fields.
 pub async fn mosaic_tile_handler(
-    State(state): State<AppState>,
+    State(state): State<Arc<AppState>>,
     Path((tms_param, z, x, y_with_ext)): Path<(String, u8, u32, String)>,
     RawQuery(raw): RawQuery,
 ) -> Response {
     let mut timer = StageTimer::new("mosaic_tile");
-    let Some(mosaic) = state.mosaic.clone() else {
+    let Some(mosaic) = &state.mosaic else {
         return with_cors(
             (
                 StatusCode::NOT_FOUND,
@@ -581,7 +567,7 @@ pub async fn mosaic_tile_handler(
     });
     #[cfg(not(feature = "perf-tracing"))]
     let span = tracing::Span::none();
-    async move {
+    async {
         let result = mosaic
             .tile_with_options(
                 TileCoord {
@@ -674,8 +660,8 @@ fn style_from_tile_query(raw: &str, format: TileFormat) -> AgResult<TileStyle> {
 }
 
 /// `GET /datasets` -> JSON array of available local dataset filenames.
-pub async fn datasets_handler(State(state): State<AppState>) -> Response {
-    match serde_json::to_string(&*state.datasets) {
+pub async fn datasets_handler(State(state): State<Arc<AppState>>) -> Response {
+    match serde_json::to_string(&state.datasets) {
         Ok(body) => with_cors(([("content-type", "application/json")], body).into_response()),
         Err(e) => with_cors(
             (
@@ -688,7 +674,7 @@ pub async fn datasets_handler(State(state): State<AppState>) -> Response {
 }
 
 /// `GET /cache/stats` -> current decoded-block cache counters.
-pub async fn cache_stats_handler(State(state): State<AppState>) -> Response {
+pub async fn cache_stats_handler(State(state): State<Arc<AppState>>) -> Response {
     with_cors(
         (
             [("content-type", "application/json")],
@@ -742,7 +728,7 @@ pub async fn formats_handler() -> Response {
 /// in WGS84 so viewers can fly to the dataset. Opens and caches the
 /// dataset on first call.
 pub async fn bounds_handler(
-    State(state): State<AppState>,
+    State(state): State<Arc<AppState>>,
     Query(params): Query<Vec<(String, String)>>,
 ) -> Response {
     let dataset = params
@@ -822,7 +808,7 @@ fn parse_byte_range(range_header: &str, total_bytes: u64) -> Option<(u64, u64)> 
 /// the startup dataset list are served. Local validators assume files are
 /// replaced atomically; in-place mutation while serving is unsupported.
 pub async fn data_file_handler(
-    State(state): State<AppState>,
+    State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
     method: Method,
     headers: HeaderMap,
@@ -830,14 +816,14 @@ pub async fn data_file_handler(
     if name.contains('/') || name.contains("..") || !state.datasets.iter().any(|d| d == &name) {
         return with_cors((StatusCode::NOT_FOUND, "unknown dataset").into_response());
     }
-    let Some(dir) = state.data_dir.clone() else {
+    let Some(dir) = &state.data_dir else {
         return with_cors((StatusCode::NOT_FOUND, "no data dir").into_response());
     };
-    let Ok(data_slot) = state.data_slots.clone().try_acquire_owned() else {
+    let Ok(data_slot) = Arc::clone(&state.data_slots).try_acquire_owned() else {
         return error_response(AgError::Overloaded);
     };
     use object_store::ObjectStore;
-    let store = match object_store::local::LocalFileSystem::new_with_prefix(&dir) {
+    let store = match object_store::local::LocalFileSystem::new_with_prefix(dir) {
         Ok(store) => store,
         Err(e) => {
             return with_cors(
@@ -1060,30 +1046,30 @@ mod tests {
         TestServer { base, task }
     }
 
+    async fn call_app(
+        mut app: impl axum::ServiceExt<
+            axum::extract::Request,
+            Response = Response,
+            Error = std::convert::Infallible,
+        >,
+    ) -> Response {
+        app.call(axum::extract::Request::new(Body::empty()))
+            .await
+            .unwrap()
+    }
+
     #[tokio::test(start_paused = true)]
     async fn request_admission_checks_deadline_before_returning_ready_response() {
-        async fn call_app(
-            mut app: impl axum::ServiceExt<
-                axum::extract::Request,
-                Response = Response,
-                Error = std::convert::Infallible,
-            >,
-        ) -> Response {
-            app.call(axum::extract::Request::new(Body::empty()))
-                .await
-                .unwrap()
-        }
-
         for elapsed in [59, 60, 61] {
             for status in [StatusCode::OK, StatusCode::INTERNAL_SERVER_ERROR] {
                 let state = AppState::new(
                     None,
-                    None,
                     vec![],
                     "http://127.0.0.1",
-                    Arc::new(BlockCache::new(Default::default())),
+                    BlockCache::new(Default::default()),
                 )
                 .with_request_tuning(1, Duration::from_secs(60));
+                let state = Arc::new(state);
                 let app = Router::new()
                     .route(
                         "/",
@@ -1093,7 +1079,7 @@ mod tests {
                         }),
                     )
                     .route_layer(axum::middleware::from_fn_with_state(
-                        state.clone(),
+                        Arc::clone(&state),
                         request_admission,
                     ));
                 let request = call_app(app);
@@ -1124,6 +1110,32 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn request_admission_releases_slot_when_request_is_dropped() {
+        let state = AppState::new(
+            None,
+            vec![],
+            "http://127.0.0.1",
+            BlockCache::new(Default::default()),
+        )
+        .with_request_tuning(1, Duration::from_secs(60));
+        let state = Arc::new(state);
+        let app = Router::new()
+            .route("/", get(std::future::pending::<StatusCode>))
+            .route_layer(axum::middleware::from_fn_with_state(
+                Arc::clone(&state),
+                request_admission,
+            ));
+        let mut request = Box::pin(call_app(app.clone()));
+        assert!(futures_util::poll!(&mut request).is_pending());
+        assert_eq!(
+            call_app(app).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        drop(request);
+        assert_eq!(state.request_slots.available_permits(), 1);
+    }
+
     #[derive(Clone, Default)]
     struct OriginGate {
         blocked: Arc<AtomicBool>,
@@ -1149,11 +1161,10 @@ mod tests {
 
     async fn fixture_origin() -> (TestServer, OriginGate) {
         let state = AppState::new(
-            None,
             Some(PathBuf::from("tests/fixtures")),
             vec!["rgb_nodata.tif".into()],
             "http://127.0.0.1",
-            Arc::new(BlockCache::new(Default::default())),
+            BlockCache::new(Default::default()),
         );
         let gate = OriginGate::default();
         let app = Router::new()
@@ -1173,7 +1184,7 @@ mod tests {
                 gate.clone(),
                 gate_origin,
             ))
-            .with_state(state);
+            .with_state(Arc::new(state));
         (serve_test_router(app).await, gate)
     }
 
@@ -1187,17 +1198,15 @@ mod tests {
         raster_style::encode_query(&raster_style::Style::from_value(document).unwrap()).unwrap()
     }
 
-    fn json_mosaic(asset: &str) -> Arc<MosaicTiler<MosaicJsonSource>> {
+    fn json_mosaic(asset: &str) -> MosaicTiler<MosaicJsonSource> {
         let document = serde_json::json!({
             "mosaicjson": "0.0.3", "minzoom": 0, "maxzoom": 1,
             "tiles": {"": [asset]}
         });
         let source: MosaicJsonSource = document.to_string().parse().unwrap();
-        Arc::new(
-            MosaicTiler::builder(source)
-                .http_policy(async_geotiff::mosaic::HttpAccessPolicy::permissive())
-                .build(),
-        )
+        MosaicTiler::builder(source)
+            .http_policy(async_geotiff::mosaic::HttpAccessPolicy::permissive())
+            .build()
     }
 
     async fn wait_until(mut condition: impl FnMut() -> bool) {
@@ -1223,35 +1232,29 @@ mod tests {
     async fn check_request_tuning(source: TileSource, attach_first: bool) {
         let (origin, gate) = fixture_origin().await;
         let asset = format!("{}/data/rgb_nodata.tif", origin.base);
-        let default = if matches!(source, TileSource::Default) {
-            Some(Arc::new(Tiler::new(Arc::new(
-                CogReader::open_http(&asset).await.unwrap(),
-            ))))
-        } else {
-            None
-        };
-        let mut state = AppState::new(
-            default,
+        let state = AppState::new(
             None,
             vec!["rgb_nodata.tif".into()],
             &origin.base,
-            Arc::new(BlockCache::new(Default::default())),
+            BlockCache::new(Default::default()),
         );
-        let attach = |state: AppState| match source {
-            TileSource::Lazy | TileSource::Default => state,
+        let attach = async |state: AppState| match source {
+            TileSource::Lazy => state,
+            TileSource::Default => state.with_default_tiler(Tiler::new(Arc::new(
+                CogReader::open_http(&asset).await.unwrap(),
+            ))),
             TileSource::Json => state.with_mosaic(json_mosaic(&asset)),
             #[cfg(feature = "stac")]
-            TileSource::Stac => state.with_stac_mosaic(Arc::new(MosaicTiler::new(
+            TileSource::Stac => state.with_stac_mosaic(MosaicTiler::new(
                 StacSource::new(&origin.base, vec![], "data").unwrap(),
-            ))),
+            )),
         };
-        if attach_first {
-            state = attach(state);
-        }
-        state = state.with_request_tuning(128, Duration::from_secs(60));
-        if !attach_first {
-            state = attach(state);
-        }
+        let tune = |state: AppState| state.with_request_tuning(128, Duration::from_secs(60));
+        let state = if attach_first {
+            tune(attach(state).await)
+        } else {
+            attach(tune(state)).await
+        };
         let path = match source {
             TileSource::Lazy => {
                 state.tiler_for(Some("rgb_nodata.tif")).await.unwrap();
@@ -1262,7 +1265,8 @@ mod tests {
             }
             _ => format!("/mosaic/tiles/WebMercatorQuad/0/0/0.png?{}", mosaic_query()),
         };
-        let frontend = serve_test_router(router(state.clone())).await;
+        let state = Arc::new(state);
+        let frontend = serve_test_router(router(Arc::clone(&state))).await;
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         gate.blocked.store(true, Ordering::SeqCst);
         tokio::time::pause();
@@ -1326,6 +1330,7 @@ mod tests {
         for (source, attach_first) in [
             (TileSource::Lazy, false),
             (TileSource::Default, false),
+            (TileSource::Default, true),
             (TileSource::Json, false),
             (TileSource::Json, true),
         ] {
@@ -1346,9 +1351,8 @@ mod tests {
         let (origin, gate) = fixture_origin().await;
         let mut foreground_gets = 0;
         for ring in [0, 1] {
-            let cache = Arc::new(BlockCache::new(Default::default()));
+            let cache = BlockCache::new(Default::default());
             let state = AppState::new(
-                None,
                 None,
                 vec!["rgb_nodata.tif".into()],
                 &origin.base,
@@ -1396,13 +1400,12 @@ mod tests {
         let mosaic = MosaicTiler::new(source);
         let state = AppState::new(
             None,
-            None,
             vec![],
             "http://127.0.0.1",
-            Arc::new(BlockCache::new(Default::default())),
+            BlockCache::new(Default::default()),
         )
-        .with_mosaic(Arc::new(mosaic));
-        let server = serve_test_router(router(state)).await;
+        .with_mosaic(mosaic);
+        let server = serve_test_router(router(Arc::new(state))).await;
         let request_url = format!(
             "{}/mosaic/tiles/WebMercatorQuad/0/0/0.png?{}",
             server.base,
@@ -1440,23 +1443,18 @@ mod tests {
             .await
             .unwrap();
         let mut state = AppState::new(
-            None,
             Some(dir.path().to_owned()),
             vec!["test.tif".into()],
             "http://127.0.0.1",
-            Arc::new(BlockCache::new(Default::default())),
+            BlockCache::new(Default::default()),
         );
         state.data_budget = WorkBudget::new(8);
-        state.data_slots = Arc::new(tokio::sync::Semaphore::new(4));
-        let _tile_slot = state
-            .request_slots
-            .clone()
-            .acquire_many_owned(64)
-            .await
-            .unwrap();
+        state.data_slots = Arc::new(Semaphore::new(4));
+        let state = Arc::new(state);
+        let _tile_slots = state.request_slots.acquire_many(64).await.unwrap();
         let get = || {
             data_file_handler(
-                State(state.clone()),
+                State(Arc::clone(&state)),
                 Path("test.tif".into()),
                 Method::GET,
                 HeaderMap::new(),
@@ -1481,19 +1479,11 @@ mod tests {
         assert_eq!(state.data_budget.used_bytes(), 0);
         assert_eq!(state.data_slots.available_permits(), 4);
 
-        state.data_slots = Arc::new(tokio::sync::Semaphore::new(1));
-        let slot = state.data_slots.clone().acquire_owned().await.unwrap();
-        let response = data_file_handler(
-            State(state.clone()),
-            Path("test.tif".into()),
-            Method::GET,
-            HeaderMap::new(),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        drop(slot);
+        let slots = state.data_slots.acquire_many(4).await.unwrap();
+        assert_eq!(get().await.status(), StatusCode::SERVICE_UNAVAILABLE);
+        drop(slots);
         let head = data_file_handler(
-            State(state.clone()),
+            State(Arc::clone(&state)),
             Path("test.tif".into()),
             Method::HEAD,
             HeaderMap::new(),
@@ -1501,7 +1491,7 @@ mod tests {
         .await;
         assert_eq!(head.status(), StatusCode::OK);
         assert_eq!(state.data_budget.used_bytes(), 0);
-        assert_eq!(state.data_slots.available_permits(), 1);
+        assert_eq!(state.data_slots.available_permits(), 4);
     }
 
     #[cfg(feature = "proj")]
@@ -1537,19 +1527,19 @@ mod tests {
             .backend(async_geotiff::mosaic::Backend::Store(store))
             .build();
         let state = AppState::new(
-            Some(Arc::new(tiler)),
             None,
             vec![],
             "http://127.0.0.1:0",
-            Arc::new(BlockCache::new(
-                async_geotiff::io::BlockCacheConfig::default(),
-            )),
+            BlockCache::new(Default::default()),
         )
-        .with_mosaic(Arc::new(mosaic));
+        .with_default_tiler(tiler)
+        .with_mosaic(mosaic);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move {
-            axum::serve(listener, router(state)).await.unwrap();
+            axum::serve(listener, router(Arc::new(state)))
+                .await
+                .unwrap();
         });
         let client = reqwest::Client::new();
         let q = "version=3.0&type=gray&expression=b1%2Bb2&method=linear&rescale=0,510&opacity=0.5";
@@ -1645,17 +1635,10 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let cache = Arc::new(BlockCache::new(
-                async_geotiff::io::BlockCacheConfig::default(),
-            ));
-            let state = AppState::new(
-                Some(Arc::new(Tiler::new(Arc::new(reader)))),
-                None,
-                vec![],
-                "http://127.0.0.1:0",
-                cache,
-            );
-            let response = bounds_handler(State(state), Query(vec![])).await;
+            let cache = BlockCache::new(Default::default());
+            let state = AppState::new(None, vec![], "http://127.0.0.1:0", cache)
+                .with_default_tiler(Tiler::new(Arc::new(reader)));
+            let response = bounds_handler(State(Arc::new(state)), Query(vec![])).await;
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(
                 response
@@ -1680,18 +1663,16 @@ mod tests {
     async fn local_ranges_return_validators_and_reject_stale_if_match() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("sample.tif"), b"abcdefgh").unwrap();
-        let cache = Arc::new(BlockCache::new(
-            async_geotiff::io::BlockCacheConfig::default(),
-        ));
+        let cache = BlockCache::new(Default::default());
         let state = AppState::new(
-            None,
             Some(dir.path().to_owned()),
             vec!["sample.tif".into()],
             "http://127.0.0.1:0",
             cache,
         );
+        let state = Arc::new(state);
         let head = data_file_handler(
-            State(state.clone()),
+            State(Arc::clone(&state)),
             Path("sample.tif".into()),
             Method::HEAD,
             HeaderMap::new(),
@@ -1708,7 +1689,7 @@ mod tests {
         headers.insert(header::RANGE, HeaderValue::from_static("bytes=2-4"));
         headers.insert(header::IF_MATCH, etag.clone());
         let response = data_file_handler(
-            State(state.clone()),
+            State(Arc::clone(&state)),
             Path("sample.tif".into()),
             Method::GET,
             headers.clone(),
@@ -1732,7 +1713,7 @@ mod tests {
         )
         .unwrap();
         let stale = data_file_handler(
-            State(state.clone()),
+            State(Arc::clone(&state)),
             Path("sample.tif".into()),
             Method::GET,
             headers,
@@ -1751,11 +1732,9 @@ mod tests {
 
     #[test]
     fn router_builds_with_axum_08_capture_syntax() {
-        let block_cache = Arc::new(BlockCache::new(
-            async_geotiff::io::BlockCacheConfig::default(),
-        ));
-        let state = AppState::new(None, None, Vec::new(), "http://127.0.0.1:0", block_cache);
-        let _router = router(state);
+        let block_cache = BlockCache::new(Default::default());
+        let state = AppState::new(None, Vec::new(), "http://127.0.0.1:0", block_cache);
+        let _router = router(Arc::new(state));
     }
 
     #[tokio::test]
@@ -1763,10 +1742,9 @@ mod tests {
         let name = "projected.tif";
         let state = AppState::new(
             None,
-            None,
             vec![name.into()],
             "unused on cache hit",
-            Arc::new(BlockCache::new(Default::default())),
+            BlockCache::new(Default::default()),
         );
         for (error, status) in [
             (

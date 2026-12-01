@@ -23,7 +23,7 @@ struct Entry {
 }
 enum Cached {
     Samples(Arc<Vec<Vec<f64>>>),
-    Transfers(Arc<StatisticsResult>),
+    Transfers(StatisticsResult),
 }
 type Cache = moka::future::Cache<String, Arc<Entry>>;
 
@@ -101,7 +101,9 @@ pub(crate) async fn resolve(
             let samples = samples.clone();
             let work_bytes =
                 samples.iter().map(|v| v.len() as u64 * 32).sum::<u64>() + transfer_bytes as u64;
-            let stage_context = context.with_work_reservation(budget.try_reserve(work_bytes)?);
+            let stage_context = context
+                .clone()
+                .with_work_reservation(budget.try_reserve(work_bytes)?);
             let raster = style.raster.clone();
             let permit = cpu.acquire().await?;
             tokio::task::spawn_blocking(move || {
@@ -109,7 +111,7 @@ pub(crate) async fn resolve(
                 stage_context.check()?;
                 let result = raster.resolve_samples(&samples)?;
                 stage_context.check()?;
-                Ok::<_, AgError>(Cached::Transfers(Arc::new(result)))
+                Ok::<_, AgError>(Cached::Transfers(result))
             })
             .await
             .map_err(|e| AgError::Warp(format!("statistics transfer: {e}")))?
@@ -175,8 +177,12 @@ async fn compute(
     // The retained allowance covers F64 bands, masks and mean-reducer counts.
     let retained_bytes = (GRID_SIZE as u64).pow(2) * (channels * 16 + 16);
     let scratch_bytes = grid_bytes - retained_bytes;
+    let warp_context = context
+        .clone()
+        .with_work_reservation(budget.try_reserve(retained_bytes)?);
+    // Warp jobs do not use input grids already held by the reducer.
     #[allow(unused_mut)]
-    let mut context = context.with_work_reservation(budget.try_reserve(retained_bytes)?);
+    let mut context = warp_context.clone();
     #[cfg(feature = "mosaic")]
     let mut reducer: Option<
         crate::mosaic::selection::Reducer<crate::mosaic::selection::NonEmptyReducer>,
@@ -208,25 +214,23 @@ async fn compute(
         // that reservation with the decoder's much larger temporary buffers.
         let work = budget.try_reserve(bytes)?;
         let scratch = budget.try_reserve(scratch_bytes)?;
-        let stage_context = context.with_work_reservation(scratch.clone());
-        if let Some(nodata) = style.nodata {
-            Arc::make_mut(&mut image).nodata = Some(nodata);
-        }
+        let warp_work = (work, scratch.clone());
+        let stage_context = warp_context.clone();
+        image.nodata = style.nodata.or(image.nodata);
         let kernel = if image.crs == Crs::epsg(4326) {
             style.resampling
         } else {
             style.reproject
         };
         let raster = style.raster.clone();
-        let ctx = stage_context.clone();
         let permit = cpu.acquire().await?;
         let warped = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let _work = work;
-            ctx.check()?;
+            let _work = warp_work;
+            stage_context.check()?;
             let image =
                 raster.warp_dependencies(&image, &Crs::epsg(4326), bbox, GRID_SIZE, kernel)?;
-            ctx.check()?;
+            stage_context.check()?;
             #[cfg(feature = "mosaic")]
             let image = if mosaic {
                 raster.prepare_mosaic(image)
@@ -251,23 +255,22 @@ async fn compute(
                     budget.try_reserve(channels * (GRID_SIZE as u64).pow(2) * 9)?,
                 );
             }
-            let ctx = context.with_work_reservation(scratch.clone());
             let permit = cpu.acquire().await?;
-            reducer = Some(
-                tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    ctx.check()?;
-                    if let Some(mut reducer) = reducer {
-                        reducer.feed(&warped)?;
-                        Ok(reducer)
-                    } else {
-                        crate::mosaic::selection::Reducer::with_rank_channel(selection, rank)
-                            .feed(&warped)
-                    }
-                })
-                .await
-                .map_err(|e| AgError::Mosaic(format!("statistics reduce: {e}")))??,
-            );
+            (reducer, context) = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let _scratch = scratch;
+                context.check()?;
+                let reducer = if let Some(mut reducer) = reducer {
+                    reducer.feed(warped)?;
+                    reducer
+                } else {
+                    crate::mosaic::selection::Reducer::with_rank_channel(selection, rank)
+                        .feed(warped)?
+                };
+                Ok::<_, AgError>((Some(reducer), context))
+            })
+            .await
+            .map_err(|e| AgError::Mosaic(format!("statistics reduce: {e}")))??;
             continue;
         }
         single = Some(warped);
@@ -503,7 +506,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let reader_budget = reader.work_budget();
+        let reader_budget = reader.work_budget().clone();
         let baseline = reader_budget.peak_bytes();
         let cpu = CpuLimiter::new(1);
         let _held = cpu.acquire().await.unwrap();

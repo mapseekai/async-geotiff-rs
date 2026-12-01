@@ -229,9 +229,7 @@ async fn aligned_spline_tiles_keep_convolution_and_halo() {
         let mut source = reader
             .read_window(0, 0, 0, read_size, read_size)
             .await
-            .unwrap()
-            .as_ref()
-            .clone();
+            .unwrap();
         // Match the style's dependency set and its F64 interpolation precision.
         source.pixels = PixelData::F64(source.pixels.band_to_f64(0).insert_axis(ndarray::Axis(0)));
         let tiler = Tiler::new(reader);

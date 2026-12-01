@@ -162,18 +162,17 @@ impl RequestContext {
         CURRENT_REQUEST.try_with(Clone::clone).ok()
     }
 
-    /// Execute synchronous work while retaining its originating request.
-    /// Capture `current()` before spawning: task locals do not follow spawned
-    /// tasks or blocking threads. A cancelled queued job must not start work.
+    /// Check the originating request before and after synchronous work.
+    /// The blocking job owns the context because task locals do not follow it.
     pub(crate) fn run_blocking<T>(
-        request: Option<Self>,
+        request: Option<&Self>,
         work: impl FnOnce() -> AgResult<T>,
     ) -> AgResult<T> {
-        if let Some(request) = &request {
+        if let Some(request) = request {
             request.check()?;
         }
         let result = work();
-        if let Some(request) = &request {
+        if let Some(request) = request {
             request.check()?;
         }
         result
@@ -191,12 +190,11 @@ impl RequestContext {
     }
 
     pub(crate) fn with_work_reservation(
-        &self,
+        mut self,
         reservation: crate::work_budget::WorkReservation,
     ) -> Self {
-        let mut next = self.clone();
-        next.work_reservations.push(reservation);
-        next
+        self.work_reservations.push(reservation);
+        self
     }
 
     pub(crate) fn check(&self) -> AgResult<()> {
@@ -244,10 +242,11 @@ mod tests {
         task.abort();
         let _ = task.await;
         assert_eq!(limiter.available_permits(), 0);
-        let result: AgResult<()> = RequestContext::run_blocking(request, || {
+        let result: AgResult<()> = RequestContext::run_blocking(request.as_ref(), || {
             panic!("work queued by a cancelled request must not start")
         });
         assert!(matches!(result, Err(AgError::Cancelled)));
+        drop(request);
         assert_eq!(limiter.available_permits(), 1);
     }
 

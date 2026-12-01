@@ -1370,11 +1370,11 @@ mod tests {
                     .unwrap();
                 let image = raster.prepare_mosaic(image);
                 if let Some(r) = &mut reducer {
-                    r.feed(&image).unwrap();
+                    r.feed(image).unwrap();
                 } else {
                     reducer = Some(
                         Reducer::with_rank_channel(config.selection(), config.rank_channel_index)
-                            .feed(&image)
+                            .feed(image)
                             .unwrap(),
                     );
                 }

@@ -73,7 +73,7 @@ curl 'http://127.0.0.1:8080/tiles/WebMercatorQuad/0/0/0.png?version=3.0&type=gra
 
 HTTP 服务只位于 `examples/serve.rs`，库本身不强制依赖 axum。下游项目通常直接使用 `CogReader`、`Tiler` 或 `MosaicTiler` 读取 COG 并生成瓦片。
 
-读取多个数据源时，建议复用同一个 `Arc<BlockCache>`，并为每个 reader 设置不同的 `source_id`，使所有数据源共享同一个解码块缓存预算。
+读取多个数据源时，可克隆同一个 `BlockCache` 句柄，并为每个 reader 设置不同的 `source_id`，使所有数据源共享同一个解码块缓存预算。
 
 ## 可选 STAC Demo
 
@@ -174,7 +174,6 @@ src/
   io/
     cog.rs            CogReader 打开、元数据和块读取编排
     block_cache.rs    共享解码块缓存（BlockKey/BlockCache，单一预算）
-    cache.rs          CacheConfig（块缓存字节预算和可选 TTL）
     decode.rs         受信号量限制的单块 spawn_blocking 解码辅助函数
     window.rs         源瓦片范围和拼接辅助函数
   warp/               Projector + Resampling + 粗网格重投影
@@ -193,7 +192,7 @@ examples/
 
 CPU 密集型解码、拼接、重投影和渲染通过受信号量限制的 `spawn_blocking` 执行。可以使用 `CogReader::builder()`（例如 `.max_decode_tasks(n)`、`.block_cache(cache)`，再调用 `.open_http(url)` / `.open_object_store(store, key)` / `.open(reader)`）调整解码并发；使用 `Tiler::with_config` 与 `async_geotiff::tiler::TilerConfig` 调整重投影和渲染并发。默认使用主机可用并行度，并将 0 限制为至少一个 permit。
 
-共享 `Arc<BlockCache>` 按驻留的解码块计账，默认容量为 **512 MiB**。为各 reader
+共享 `BlockCache` 按驻留的解码块计账，默认容量为 **512 MiB**。为各 reader
 设置同一个 `ReaderConfig::block_cache` 和不同的 `ReaderConfig::source_id`，即可共享
 该容量。`MosaicTiler` 通过 `ReaderPool` 共享缓存。正在读取的数据、解码缓冲区及其他
 进行中的工作由独立的 `WorkBudget` 计账。
@@ -226,12 +225,12 @@ tracing_subscriber::registry()
     .init();
 ```
 
-**缓存指标 → gauges/counters。** 应用创建共享的 `Arc<BlockCache>`，可以定期读取 `BlockCache::stats()` 并送入指标后端：
+**缓存指标 → gauges/counters。** 应用创建共享的 `BlockCache`，可以定期读取 `BlockCache::stats()` 并送入指标后端：
 
 ```rust
 let s = block_cache.stats(); // BlockCacheStats { hits, misses, decoded, fetched, entries, resident_bytes }
 // 命中率             = hits / (hits + misses)
-// 获取放大系数        = fetched / decoded（1.0 表示没有重复冷启动获取）
+// fetched 统计请求获取的块数，decoded 统计成功初始化的块数
 // 内存压力            = resident_bytes / configured budget
 ```
 
