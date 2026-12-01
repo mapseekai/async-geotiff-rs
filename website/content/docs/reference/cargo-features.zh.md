@@ -4,7 +4,7 @@ description: async-geotiff 的编译期 feature 标志、默认配置与依赖�
 weight: 20
 ---
 
-`async-geotiff` 0.13 的编译期 feature 列表。PNG 编码始终编译；`serve`、`mosaic_source` 和 `mosaic_json` 示例要求启用 `mosaic`。
+`async-geotiff` 0.14 的编译期 feature 列表。PNG 编码始终编译；`serve`、`mosaic_source` 和 `mosaic_json` 示例要求启用 `mosaic`。
 
 | Feature | 默认 | 作用 |
 | --- | ---: | --- |

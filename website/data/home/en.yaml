@@ -2,7 +2,7 @@ sections: [hero, cards, cta]
 
 hero:
   align: center
-  eyebrow: async-geotiff 0.13 · Raster Style 3.0
+  eyebrow: async-geotiff 0.14 · Raster Style 3.0
   title_lines:
     - words: [{ text: Async COG reading. }]
     - words: [{ text: XYZ tile rendering. }]

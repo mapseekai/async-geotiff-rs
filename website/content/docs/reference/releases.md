@@ -1,6 +1,6 @@
 ---
 title: Releases and crates.io
-description: Crate package contents, pre-release verification commands, publication steps, and 0.12 to 0.13 upgrade notes.
+description: Crate package contents, pre-release verification commands, publication steps, and 0.13 to 0.14 upgrade notes.
 weight: 40
 ---
 
@@ -33,8 +33,8 @@ The `.crate` archive is written under `target/package/`. Add `--allow-dirty` onl
 Commit the release changes and push the matching tag:
 
 ```sh
-git tag v0.13.0
-git push origin main v0.13.0
+git tag v0.14.0
+git push origin main v0.14.0
 ```
 
 - **GitHub Release and docs:** The `Release` workflow verifies the tag against `Cargo.toml`, installs native dependencies, runs tests, builds the `.crate` archive, attaches it to a GitHub Release, and triggers Cloudflare Pages deployment of the exact commit's documentation. Pushing a tag alone does not upload to crates.io.
@@ -49,8 +49,8 @@ cargo +stable publish --locked
 
 Published crate versions are immutable; verify archive contents and version numbers before uploading. See the [Cargo publishing guide](https://doc.rust-lang.org/cargo/reference/publishing.html).
 
-## Upgrade from 0.12 to 0.13 {#migration}
+## Upgrade from 0.13 to 0.14 {#migration}
 
-- **Raster Style:** Remains `raster-style = "=0.4.0"` (protocol 3.0 / Q3).
-- **STAC custom HTTP clients:** Replace `StacSource::with_http_client` (now returns an error) with `StacSource::with_http_client_builder`, passing an unbuilt `reqwest` 0.11 `ClientBuilder`. See [mosaics](/docs/guides/mosaics/) for redirect and header rules.
-- **Fixes included in 0.13.0:** Independent mask tile grids, polar geographic bounds, Alpha point queries, exact-grid `cubic_spline` resampling, extreme finite `f64` resampling, `Histogram::quantile` overflow handling, and example-server timeout/admission propagation.
+- **Module exports:** Import `CogReader`, `CogReaderBuilder`, and `ReaderConfig` from `async_geotiff::io`, and `render` and `CompiledTileStyle` from `async_geotiff::render` (`io::cog` and `render::pipeline` are private).
+- **Ownership and cache handles:** `CogReader::read_window` returns an owned `ImageData`, `Tiler::warp_tile` / `warp_tile_with_options` return `Option<ImageData>`, and `compile_cached` returns a `CompiledTileStyle`. Pass `BlockCache` directly and clone it to share across readers.
+- **MosaicJSON parsing:** Parse JSON text with `json.parse::<MosaicJsonSource>()` (`FromStr`) instead of the removed inherent `MosaicJsonSource::from_str`.

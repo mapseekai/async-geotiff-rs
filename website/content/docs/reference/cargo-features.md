@@ -4,7 +4,7 @@ description: Compile-time feature flags, default settings, and dependency effect
 weight: 20
 ---
 
-Compile-time feature flags for `async-geotiff` 0.13. PNG encoding is always compiled; the `serve`, `mosaic_source`, and `mosaic_json` examples require `mosaic`.
+Compile-time feature flags for `async-geotiff` 0.14. PNG encoding is always compiled; the `serve`, `mosaic_source`, and `mosaic_json` examples require `mosaic`.
 
 | Feature | Default | Effect |
 | --- | ---: | --- |

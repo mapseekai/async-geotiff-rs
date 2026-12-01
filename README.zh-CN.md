@@ -20,14 +20,14 @@
 
 ```toml
 [dependencies]
-async-geotiff = "0.13.0"
+async-geotiff = "0.14.0"
 ```
 
 默认启用 `proj` 和 `mosaic` feature。如需去掉系统 `libproj` 依赖并保留镶嵌能力：
 
 ```toml
 [dependencies]
-async-geotiff = { version = "0.13.0", default-features = false, features = ["mosaic"] }
+async-geotiff = { version = "0.14.0", default-features = false, features = ["mosaic"] }
 ```
 
 HTTP 服务仅位于 `examples/serve.rs`，库本身不依赖 Axum。业务代码直接调用 `CogReader`、`Tiler` 或 `MosaicTiler`。读取多个数据源时，克隆同一个 `BlockCache` 句柄并为每个 reader 分配唯一的 `source_id`，即可让所有 reader 共享同一份解码块内存预算。

@@ -4,7 +4,7 @@ description: Default memory budgets, request admission, deadlines, cancellation,
 weight: 40
 ---
 
-Resource limits, cancellation semantics, mosaic ordering, and snapshot consistency contracts enforced by `async-geotiff` 0.13.
+Resource limits, cancellation semantics, mosaic ordering, and snapshot consistency contracts enforced by `async-geotiff` 0.14.
 
 ## Working memory {#memory}
 

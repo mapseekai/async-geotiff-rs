@@ -10,6 +10,8 @@ called out explicitly under a **⚠️ BREAKING** marker.
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-01
+
 ### ⚠️ BREAKING
 
 - Import `CogReader`, `CogReaderBuilder` and `ReaderConfig` from
@@ -559,7 +561,9 @@ called out explicitly under a **⚠️ BREAKING** marker.
 - PNG output; example axum server with MapLibre / OpenLayers / Leaflet
   viewers and a local `data/*.tif` dataset picker.
 
-[Unreleased]: https://github.com/mapseekai/async-geotiff-rs/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/mapseekai/async-geotiff-rs/compare/v0.14.0...HEAD
+
+[0.14.0]: https://github.com/mapseekai/async-geotiff-rs/releases/tag/v0.14.0
 
 [0.13.0]: https://github.com/mapseekai/async-geotiff-rs/releases/tag/v0.13.0
 

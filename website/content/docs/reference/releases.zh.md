@@ -1,6 +1,6 @@
 ---
 title: 版本发布与 crates.io
-description: async-geotiff 的打包范围、发布前验证命令、发布流程以及 0.12 到 0.13 升级要点。
+description: async-geotiff 的打包范围、发布前验证命令、发布流程以及 0.13 到 0.14 升级要点。
 weight: 40
 ---
 
@@ -33,8 +33,8 @@ cargo +stable publish --dry-run --locked
 提交发布变更并推送与版本号一致的标签：
 
 ```sh
-git tag v0.13.0
-git push origin main v0.13.0
+git tag v0.14.0
+git push origin main v0.14.0
 ```
 
 - **GitHub Release 与文档部署：** `Release` workflow 会核对标签与 `Cargo.toml` 版本号、安装原生依赖、运行测试、生成 `.crate` 归档并附加到 GitHub Release，随后触发 Cloudflare Pages 部署该精确提交的文档。仅推送标签不会上传到 crates.io。
@@ -49,8 +49,8 @@ cargo +stable publish --locked
 
 已发布版本不可覆盖，上传前需确认归档内容与版本号。详见 [Cargo 发布指南](https://doc.rust-lang.org/cargo/reference/publishing.html)。
 
-## 从 0.12 升级到 0.13 {#migration}
+## 从 0.13 升级到 0.14 {#migration}
 
-- **Raster Style：** 维持 `raster-style = "=0.4.0"`（协议 3.0 / Q3）。
-- **STAC 自定义 HTTP 客户端：** 将 `StacSource::with_http_client`（现返回错误）替换为 `StacSource::with_http_client_builder`，传入未构建的 `reqwest` 0.11 `ClientBuilder`；重定向与请求头规则见[镶嵌与 STAC](/zh/docs/guides/mosaics/)。
-- **0.13.0 核心修复：** 独立掩膜瓦片网格、极区地理范围、Alpha 点查询、精确对齐网格的 `cubic_spline` 重采样、极端有限 `f64` 重采样、`Histogram::quantile` 溢出处理以及示例服务超时与准入配置透传。
+- **模块导出：** 从 `async_geotiff::io` 导入 `CogReader`、`CogReaderBuilder` 与 `ReaderConfig`，从 `async_geotiff::render` 导入 `render` 与 `CompiledTileStyle`（`io::cog` 和 `render::pipeline` 已改为私有）。
+- **所有权与缓存句柄：** `CogReader::read_window` 返回独占 `ImageData`，`Tiler::warp_tile` / `warp_tile_with_options` 返回 `Option<ImageData>`，`compile_cached` 返回 `CompiledTileStyle`。直接传入 `BlockCache` 并通过克隆在多个 reader 间共享。
+- **MosaicJSON 解析：** 使用 `json.parse::<MosaicJsonSource>()`（`FromStr`）替代已移除的固有方法 `MosaicJsonSource::from_str`。

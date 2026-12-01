@@ -14,7 +14,7 @@ cascade:
   footer_style: slim
 ---
 
-Documentation for `async-geotiff` 0.13, organized by task:
+Documentation for `async-geotiff` 0.14, organized by task:
 
 - [Overview](overview/) covers capabilities, architecture, and scope boundaries.
 - [Get started](get-started/) covers build prerequisites, the example server, and library integration.

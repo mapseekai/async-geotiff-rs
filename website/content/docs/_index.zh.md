@@ -14,7 +14,7 @@ cascade:
   footer_style: slim
 ---
 
-`async-geotiff` 0.13 文档按使用场景划分如下：
+`async-geotiff` 0.14 文档按使用场景划分如下：
 
 - [项目概览](overview/) 介绍核心能力、内部架构与职责边界。
 - [快速开始](get-started/) 涵盖构建依赖、示例服务与库集成方式。
