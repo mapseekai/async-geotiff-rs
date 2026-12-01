@@ -141,15 +141,22 @@ src/
   crs.rs              Crs 标识
   pixel.rs            PixelData + ImageData
   tms.rs              WebMercatorQuad + WorldCRS84Quad
+  blocking.rs         用于 spawn_blocking 并发的 CpuLimiter
+  request.rs          RequestLimiter、RequestOptions 与取消控制
+  work_budget.rs      限制在途工作内存的 WorkBudget
   io/
     cog.rs            CogReader 打开、元数据与块读取编排
     block_cache.rs    共享解码块缓存（BlockKey/BlockCache）
     decode.rs         受信号量限制的单块解码辅助函数
+    point.rs          CogReader::point 点查询
+    snapshot.rs       SnapshotPolicy 与强校验器约束
+    stats.rs          嵌入式统计与直方图
     window.rs         源瓦片范围与拼接辅助函数
   warp/               Projector + Resampling + 粗网格重投影
   render/             colormap、expression、encode、pipeline
   style/              Raster Style JSON/Q3 校验与渲染计划
   tiler.rs            单源瓦片编排器
+  mosaic/             MosaicTiler、MosaicSource、MosaicJSON、STAC、HttpAccessPolicy
 examples/
   serve.rs            示例服务入口与查看器装配
   serve/server.rs     示例服务的 Axum 路由

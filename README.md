@@ -141,15 +141,22 @@ src/
   crs.rs              Crs identifier
   pixel.rs            PixelData + ImageData
   tms.rs              WebMercatorQuad + WorldCRS84Quad
+  blocking.rs         CpuLimiter for spawn_blocking concurrency
+  request.rs          RequestLimiter, RequestOptions, and cancellation
+  work_budget.rs      WorkBudget for active in-flight memory
   io/
     cog.rs            CogReader open/metadata/block-fetch orchestration
     block_cache.rs    shared decoded-block cache (BlockKey/BlockCache)
     decode.rs         semaphore-limited single-block decode helper
+    point.rs          CogReader::point queries
+    snapshot.rs       SnapshotPolicy and validator enforcement
+    stats.rs          embedded statistics and histograms
     window.rs         source tile-range and stitch helpers
   warp/               Projector + Resampling + coarse-grid warp
   render/             colormap, expression, encode, pipeline
   style/              Raster Style JSON/Q3 validation and render plans
   tiler.rs            single-source orchestrator
+  mosaic/             MosaicTiler, MosaicSource, MosaicJSON, STAC, HttpAccessPolicy
 examples/
   serve.rs            demo entrypoint and viewer wiring
   serve/server.rs     axum routes for the demo server
