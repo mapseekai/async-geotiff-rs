@@ -1,6 +1,6 @@
 [package]
 name = "async-geotiff"
-version = "0.14.0"
+version = "0.14.1"
 publish = ["crates-io"]
 edition = "2021"
 rust-version = "1.92"
@@ -35,7 +35,7 @@ async-tiff        = "0.4.0"
 async-trait       = "0.1"
 object_store      = { version = "0.14", features = ["http", "aws"] }
 tile-grid         = "0.6"
-proj              = { version = "0.31", optional = true }
+proj              = { version = "0.32", optional = true }
 raffine           = "0.2"
 ndarray           = { version = "0.17", features = ["rayon"] }
 fast_image_resize = { version = "6", features = ["rayon"] }

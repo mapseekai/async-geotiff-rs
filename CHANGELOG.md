@@ -10,6 +10,12 @@ called out explicitly under a **⚠️ BREAKING** marker.
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-02
+
+### Fixed
+
+- Use `proj` 0.32 for PROJ 9.9 and compatibility with newer SQLite dependencies.
+
 ## [0.14.0] - 2026-12-01
 
 ### ⚠️ BREAKING
@@ -561,7 +567,9 @@ called out explicitly under a **⚠️ BREAKING** marker.
 - PNG output; example axum server with MapLibre / OpenLayers / Leaflet
   viewers and a local `data/*.tif` dataset picker.
 
-[Unreleased]: https://github.com/mapseekai/async-geotiff/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/mapseekai/async-geotiff/compare/v0.14.1...HEAD
+
+[0.14.1]: https://github.com/mapseekai/async-geotiff/releases/tag/v0.14.1
 
 [0.14.0]: https://github.com/mapseekai/async-geotiff/releases/tag/v0.14.0
 
